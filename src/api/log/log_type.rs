@@ -1,4 +1,5 @@
 /// Origin of a log record. Existing numeric values are stable.
+#[non_exhaustive]
 #[repr(i32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum LogType {
@@ -16,4 +17,6 @@ pub enum LogType {
     Common = 5,
     /// HTTP client subsystem.
     HTTP = 6,
+    /// TCP client subsystem.
+    TCP = 7,
 }

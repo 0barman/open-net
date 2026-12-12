@@ -135,9 +135,9 @@ native indices can be reused. On Windows the mask is derived from the unicast
 address's on-link prefix, not the adapter prefix list's first matching host prefix.
 An invalid native on-link prefix returns an I/O `InvalidData` error.
 
-Unknown optional facts remain `None` or `Unknown`. In particular, the Unix
-`IFF_RUNNING` flag used by `if-addrs` does not prove physical carrier. A bridge
-can be reported operational Up while native link evidence says inactive.
+Unknown optional facts remain `None` or `Unknown`. The Unix `IFF_RUNNING`
+flag alone cannot establish whether there is a physical link. A bridge can
+report an operational state of `Up` while native link evidence says inactive.
 
 - macOS: SystemConfiguration interface types, Link/Active and IPv4 PrimaryInterface.
 - Windows: IP Helper interface/media facts and lowest connected IPv4 default
@@ -275,12 +275,10 @@ fn main() -> open_net::Result<()> {
 }
 ```
 
-Deterministic SDK fixtures cover the inactive-bridge case, private-prefix parity,
-VPN/default routes, active bridges, unknown/failed metadata, address boundaries,
-enumeration order, and repeated IPs. Validate the public API and lifecycle on the
-platforms your application supports, including failure and recovery behavior.
-Platform parser tests and cross-compilation are not substitutes for native
-execution or actual peer connectivity tests.
+Check the selected address on the platforms your application supports.
+When several interfaces share an IP, verify the interface ID as well as the
+address. If a VPN or bridge is present, inspect the link and route evidence.
+Test connectivity from an actual peer, including after a network change.
 
-Native ownership and the exact unsafe audit records are described in
-[LAN native safety](lan_ipv4_native_safety.md).
+The [native collection guide](lan_ipv4_native_safety.md) explains how the
+platform collectors handle missing metadata and native resources.

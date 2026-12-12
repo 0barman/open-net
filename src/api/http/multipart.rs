@@ -11,6 +11,45 @@ use std::fmt;
 use std::path::Path;
 
 const BOUNDARY_BYTES: usize = 18;
+const BINARY_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/octet-stream");
+
+#[derive(Clone, Copy)]
+enum FilenameEncoding {
+    PathComponent,
+    DisplayName,
+}
+
+impl FilenameEncoding {
+    fn validate(self, value: &str) -> Result<(), NetError> {
+        if value.is_empty()
+            || value.chars().any(char::is_control)
+            || value.contains('/')
+            || (matches!(self, Self::PathComponent) && value.contains('\\'))
+        {
+            let reason = match self {
+                Self::PathComponent => {
+                    "multipart filename must be a single non-empty path component"
+                }
+                Self::DisplayName => "expected a non-empty display name without '/' or controls",
+            };
+            return Err(NetError::input("multipart.filename", reason));
+        }
+        Ok(())
+    }
+
+    /// Prepare the contents of the quoted `filename` parameter before storing the part.
+    fn encode(self, value: String) -> Result<String, NetError> {
+        self.validate(&value)?;
+        if !value.contains('"') {
+            return Ok(value);
+        }
+        let quote = match self {
+            Self::PathComponent => "\\\"",
+            Self::DisplayName => "%22",
+        };
+        Ok(value.replace('"', quote))
+    }
+}
 
 #[derive(Clone)]
 enum Part {
@@ -20,7 +59,8 @@ enum Part {
     },
     Bytes {
         name: String,
-        filename: Option<String>,
+        encoded_filename: Option<String>,
+        content_type: HeaderValue,
         value: Bytes,
     },
 }
@@ -90,7 +130,8 @@ impl Multipart {
         let name = validate_token("multipart.name", name.into())?;
         self.parts.push(Part::Bytes {
             name,
-            filename: None,
+            encoded_filename: None,
+            content_type: BINARY_CONTENT_TYPE,
             value: value.into(),
         });
         Ok(self)
@@ -98,16 +139,97 @@ impl Multipart {
 
     /// Add an in-memory file field with a caller-provided filename.
     pub fn file_bytes(
-        mut self,
+        self,
         name: impl Into<String>,
         filename: impl Into<String>,
         value: impl Into<Bytes>,
     ) -> Result<Self, NetError> {
+        self.add_file_bytes(name, filename, FilenameEncoding::PathComponent, None, value)
+    }
+
+    /// Add an in-memory file with an explicit part `Content-Type`, including its parameters.
+    ///
+    /// An invalid media type, a wildcard, or an invalid header value returns
+    /// `InvalidInput` during construction. Use [`Self::file_bytes`] when the type is unknown.
+    pub fn file_bytes_with_mime(
+        self,
+        name: impl Into<String>,
+        filename: impl Into<String>,
+        mime: &str,
+        value: impl Into<Bytes>,
+    ) -> Result<Self, NetError> {
+        self.add_file_bytes(
+            name,
+            filename,
+            FilenameEncoding::PathComponent,
+            Some(mime),
+            value,
+        )
+    }
+
+    /// Add an in-memory file with a display name that can contain literal backslashes.
+    ///
+    /// `display_name` is metadata supplied by the caller. For the quoted `filename`
+    /// parameter, the SDK preserves UTF-8 and backslashes and writes `"` as `%22`,
+    /// following HTML form filename escaping for accepted characters. How a peer
+    /// interprets these bytes depends on its multipart parser.
+    ///
+    /// Pass `Some(mime)` for a concrete part media type, optionally with parameters,
+    /// or `None` for `application/octet-stream`. Use [`Self::file_bytes`] or
+    /// [`Self::file_bytes_with_mime`] for a single-component filename.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` at `RequestBuild` if the field name or display name is
+    /// empty or contains a control character, the display name contains `/`, or the
+    /// supplied media type is invalid or has a wildcard in its type or subtype.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use open_net::api::http::Multipart;
+    ///
+    /// let form = Multipart::new()
+    ///     .text("key", "uploads/cover.png")?
+    ///     .file_bytes_with_display_name("file", r"room\cover.png", Some("image/png"), "abc")?;
+    /// # Ok::<(), open_net::api::error::NetError>(())
+    /// ```
+    pub fn file_bytes_with_display_name(
+        self,
+        name: impl Into<String>,
+        display_name: impl Into<String>,
+        mime: Option<&str>,
+        value: impl Into<Bytes>,
+    ) -> Result<Self, NetError> {
+        self.add_file_bytes(
+            name,
+            display_name,
+            FilenameEncoding::DisplayName,
+            mime,
+            value,
+        )
+    }
+
+    fn add_file_bytes(
+        mut self,
+        name: impl Into<String>,
+        filename: impl Into<String>,
+        encoding: FilenameEncoding,
+        mime: Option<&str>,
+        value: impl Into<Bytes>,
+    ) -> Result<Self, NetError> {
+        let content_type = match mime {
+            Some(mime) => file_content_type(mime).ok_or_else(|| {
+                NetError::input("multipart.mime", "expected a concrete media type")
+            })?,
+            None => BINARY_CONTENT_TYPE,
+        };
         let name = validate_token("multipart.name", name.into())?;
-        let filename = validate_filename(filename.into())?;
+        let encoded_filename = encoding.encode(filename.into())?;
         self.parts.push(Part::Bytes {
             name,
-            filename: Some(filename),
+            encoded_filename: Some(encoded_filename),
+            content_type,
             value: value.into(),
         });
         Ok(self)
@@ -120,7 +242,7 @@ impl Multipart {
             .file_name()
             .and_then(|value| value.to_str())
             .ok_or_else(|| NetError::input("multipart.filename", "file path has no filename"))?;
-        let filename = validate_filename(filename.to_owned())?;
+        FilenameEncoding::PathComponent.validate(filename)?;
         let value = std::fs::read(path).map_err(|error| {
             NetError::with_source(ErrorKind::Io, error).with_stage(ErrorStage::RequestBuild)
         })?;
@@ -157,11 +279,14 @@ impl Multipart {
                 }
                 Part::Bytes {
                     name,
-                    filename,
+                    encoded_filename,
+                    content_type,
                     value,
                 } => {
-                    write_disposition(&mut body, &name, filename.as_deref())?;
-                    body.extend_from_slice(b"Content-Type: application/octet-stream\r\n\r\n");
+                    write_disposition(&mut body, &name, encoded_filename.as_deref())?;
+                    body.extend_from_slice(b"Content-Type: ");
+                    body.extend_from_slice(content_type.as_bytes());
+                    body.extend_from_slice(b"\r\n\r\n");
                     body.extend_from_slice(value.as_ref());
                 }
             }
@@ -179,6 +304,58 @@ impl Multipart {
     }
 }
 
+// RFC 9110 §§5.6 and 8.3.1. Parse the borrowed input before allocating the
+// header. HeaderValue also rejects forbidden controls inside quoted values.
+fn file_content_type(mime: &str) -> Option<HeaderValue> {
+    let mime = mime.trim_matches([' ', '\t']);
+    let (ty, rest) = take_http_token(mime)?;
+    let (subtype, mut rest) = take_http_token(rest.strip_prefix('/')?)?;
+    if ty.contains('*') || subtype.contains('*') {
+        return None;
+    }
+    while !rest.is_empty() {
+        rest = rest
+            .trim_start_matches([' ', '\t'])
+            .strip_prefix(';')?
+            .trim_start_matches([' ', '\t']);
+        if rest.is_empty() || rest.starts_with(';') {
+            continue;
+        }
+        let (_, after_name) = take_http_token(rest)?;
+        let value = after_name.strip_prefix('=')?;
+        rest = if let Some(quoted) = value.strip_prefix('"') {
+            after_quoted_value(quoted)?
+        } else {
+            take_http_token(value)?.1
+        };
+    }
+    HeaderValue::from_str(mime).ok()
+}
+
+fn take_http_token(input: &str) -> Option<(&str, &str)> {
+    let rest = input
+        .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c));
+    let len = input.len() - rest.len();
+    if len == 0 {
+        return None;
+    }
+    input.split_at_checked(len)
+}
+
+fn after_quoted_value(input: &str) -> Option<&str> {
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(chars.as_str()),
+            '\\' => {
+                chars.next()?;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn validate_token(field: &'static str, value: String) -> Result<String, NetError> {
     if value.is_empty() || value.chars().any(|character| character.is_control()) {
         return Err(NetError::input(
@@ -189,31 +366,17 @@ fn validate_token(field: &'static str, value: String) -> Result<String, NetError
     Ok(value)
 }
 
-fn validate_filename(value: String) -> Result<String, NetError> {
-    if value.is_empty()
-        || value.chars().any(|character| character.is_control())
-        || value.contains('/')
-        || value.contains('\\')
-    {
-        return Err(NetError::input(
-            "multipart.filename",
-            "multipart filename must be a single non-empty path component",
-        ));
-    }
-    Ok(value)
-}
-
 fn write_disposition(
     body: &mut Vec<u8>,
     name: &str,
-    filename: Option<&str>,
+    encoded_filename: Option<&str>,
 ) -> Result<(), NetError> {
     body.extend_from_slice(b"Content-Disposition: form-data; name=\"");
     write_quoted(body, name)?;
     body.extend_from_slice(b"\"");
-    if let Some(filename) = filename {
+    if let Some(encoded_filename) = encoded_filename {
         body.extend_from_slice(b"; filename=\"");
-        write_quoted(body, filename)?;
+        body.extend_from_slice(encoded_filename.as_bytes());
         body.extend_from_slice(b"\"");
     }
     body.extend_from_slice(b"\r\n");
@@ -252,18 +415,23 @@ fn self_contains_boundary(parts: &[Part], boundary: &str) -> bool {
         }
         Part::Bytes {
             name,
-            filename,
+            encoded_filename,
+            content_type,
             value,
         } => {
             name.as_bytes()
                 .windows(marker.len())
                 .any(|window| window == marker)
-                || filename.as_ref().is_some_and(|filename| {
+                || encoded_filename.as_ref().is_some_and(|filename| {
                     filename
                         .as_bytes()
                         .windows(marker.len())
                         .any(|window| window == marker)
                 })
+                || content_type
+                    .as_bytes()
+                    .windows(marker.len())
+                    .any(|window| window == marker)
                 || value
                     .as_ref()
                     .windows(marker.len())
@@ -287,6 +455,207 @@ fn make_boundary() -> Result<String, getrandom::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_builders_match_the_complete_wire_format() -> Result<(), crate::BoxError> {
+        let disk_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("rust-toolchain.toml");
+        let mut form = Multipart::new()
+            .text(r#"title"\name"#, "中文")?
+            .bytes("empty", Bytes::new())?
+            .file_bytes("upload", "相\"片.bin", Bytes::from_static(b"\x00\xff"))?
+            .file("disk", &disk_file)?;
+        form.boundary = "qa-legacy".into();
+        let (body, content_type) = form.encode()?;
+        let mut expected = concat!(
+            "--qa-legacy\r\n",
+            r#"Content-Disposition: form-data; name="title\"\\name""#,
+            "\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n中文\r\n",
+            "--qa-legacy\r\nContent-Disposition: form-data; name=\"empty\"\r\n",
+            "Content-Type: application/octet-stream\r\n\r\n\r\n",
+            "--qa-legacy\r\n",
+            r#"Content-Disposition: form-data; name="upload"; filename="相\"片.bin""#,
+            "\r\n",
+            "Content-Type: application/octet-stream\r\n\r\n",
+        )
+        .as_bytes()
+        .to_vec();
+        expected.extend_from_slice(b"\x00\xff\r\n--qa-legacy\r\n");
+        expected.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"disk\"; filename=\"rust-toolchain.toml\"\r\n\
+              Content-Type: application/octet-stream\r\n\r\n",
+        );
+        expected.extend_from_slice(&std::fs::read(disk_file)?);
+        expected.extend_from_slice(b"\r\n--qa-legacy--\r\n");
+        if content_type != "multipart/form-data; boundary=qa-legacy" || body.as_ref() != expected {
+            return Err("legacy multipart body or outer content type changed".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn display_filename_preserves_literal_bytes_and_escapes_only_quotes(
+    ) -> Result<(), crate::BoxError> {
+        let mime = "text/plain; charset=utf-8";
+        let mut form = Multipart::new().file_bytes_with_display_name(
+            r#"field"\name"#,
+            r#"照\\片%5C"尾\"#,
+            Some(mime),
+            Bytes::from_static(&[0, 255]),
+        )?;
+        form.boundary = "display-name-test".into();
+        let (body, _) = form.encode()?;
+        let mut expected = concat!(
+            "--display-name-test\r\n",
+            r#"Content-Disposition: form-data; name="field\"\\name"; filename="照\\片%5C%22尾\""#,
+            "\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+        )
+        .as_bytes()
+        .to_vec();
+        expected.extend_from_slice(b"\x00\xff\r\n--display-name-test--\r\n");
+        if body.as_ref() != expected {
+            return Err("display filename or binary file part changed on the wire".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_builders_keep_input_error_details() -> Result<(), crate::BoxError> {
+        for (result, field) in [
+            (Multipart::new().text("bad\r\n", "x"), "multipart.name"),
+            (Multipart::new().bytes("", Bytes::new()), "multipart.name"),
+            (
+                Multipart::new().file_bytes("", "/", Bytes::new()),
+                "multipart.name",
+            ),
+            (
+                Multipart::new().file_bytes("ok", "/", Bytes::new()),
+                "multipart.filename",
+            ),
+            (
+                Multipart::new().file_bytes("file", r"room\cover.png", "abc"),
+                "multipart.filename",
+            ),
+            (
+                Multipart::new().file_bytes_with_mime(
+                    "file",
+                    r"room\cover.png",
+                    "image/png",
+                    "abc",
+                ),
+                "multipart.filename",
+            ),
+            (
+                Multipart::new().file("ok", Path::new("")),
+                "multipart.filename",
+            ),
+            #[cfg(unix)]
+            (
+                Multipart::new().file("file", Path::new(r"room\cover.png")),
+                "multipart.filename",
+            ),
+        ] {
+            match result {
+                Err(error)
+                    if error.kind() == ErrorKind::InvalidInput
+                        && error.context().stage == Some(ErrorStage::RequestBuild)
+                        && error.config_error().map(|error| error.field()) == Some(field) => {}
+                other => {
+                    return Err(format!("unexpected legacy error for {field}: {other:?}").into())
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_mime_is_local_to_its_part_and_preserves_parameters() -> Result<(), crate::BoxError> {
+        let mime = r#"application/vnd.test+json; profile="Mixed; A\"B"; tag="*""#;
+        let (body, _) = Multipart::new()
+            .file_bytes_with_mime("custom", "test.json", mime, "{}")?
+            .file_bytes("legacy", "test.bin", "legacy bytes")?
+            .bytes("plain", "plain bytes")?
+            .encode()?;
+        let body = std::str::from_utf8(&body)?;
+        let custom = format!("filename=\"test.json\"\r\nContent-Type: {mime}\r\n\r\n{{}}\r\n");
+        for expected in [
+            custom.as_str(),
+            "filename=\"test.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nlegacy bytes\r\n",
+            "name=\"plain\"\r\nContent-Type: application/octet-stream\r\n\r\nplain bytes\r\n",
+        ] {
+            if !body.contains(expected) {
+                return Err(format!("missing encoded file or binary field: {expected}").into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_file_mime_fails_during_construction() -> Result<(), crate::BoxError> {
+        for mime in [
+            "",
+            "image",
+            "image/",
+            "/png",
+            "image/*",
+            "*/*",
+            "application/*+json",
+            "text/plain; charset=",
+            "text/plain; =value",
+            "text/plain; charset =value",
+            "text/plain; charset= value",
+            "text/plain; charset=value extra",
+            "text/plain; profile=\"value\"extra",
+            "text/plain; charset=\"unterminated",
+            "text/plain; profile=\"trailing escape\\",
+            "text/plain; profile=\"control\x7f\"",
+            "image/png\r\nX-Header: forged",
+            "text/plain; label=\"value\\\r\nforged\"",
+        ] {
+            match Multipart::new().file_bytes_with_mime("file", "photo.png", mime, Bytes::new()) {
+                Err(error)
+                    if error.kind() == ErrorKind::InvalidInput
+                        && error.context().stage == Some(ErrorStage::RequestBuild) => {}
+                other => return Err(format!("unexpected result for {mime:?}: {other:?}").into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_valid_http_parameters() -> Result<(), crate::BoxError> {
+        for mime in [
+            "text/plain; profile=a~b",
+            "text/plain; profile=!#$%&'*+-.^_`|~",
+            "text/plain;;charset=utf-8",
+            "text/plain \t; ;\t flag=\"\" ;",
+            "text/plain; profile=\" \té;\\\"\\\\\"",
+        ] {
+            let (body, _) = Multipart::new()
+                .file_bytes_with_mime("file", "test.txt", mime, Bytes::new())?
+                .encode()?;
+            if !std::str::from_utf8(&body)?.contains(&format!("Content-Type: {mime}\r\n")) {
+                return Err(format!("media type parameters were changed: {mime:?}").into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_mime_parameters_participate_in_boundary_selection() -> Result<(), crate::BoxError> {
+        let mut form = Multipart::new().file_bytes_with_mime(
+            "file",
+            "image.png",
+            "image/png; profile=fixed-boundary",
+            Bytes::new(),
+        )?;
+        form.boundary = "fixed-boundary".into();
+        let (_, content_type) = form.encode()?;
+        if content_type == "multipart/form-data; boundary=fixed-boundary" {
+            return Err("a boundary colliding with a file media type was reused".into());
+        }
+        Ok(())
+    }
 
     #[test]
     fn encodes_text_binary_and_file_parts_without_leaking_debug_values() {

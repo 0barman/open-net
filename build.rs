@@ -3,6 +3,12 @@
 mod macos_config;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The demo opts in when running its tests against private WebSocket state.
+    println!("cargo:rustc-check-cfg=cfg(open_net_demo_freshness_tests)");
+    println!("cargo:rerun-if-env-changed=OPEN_NET_DEMO_FRESHNESS_TESTS");
+    if std::env::var("OPEN_NET_DEMO_FRESHNESS_TESTS").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=open_net_demo_freshness_tests");
+    }
     #[cfg(feature = "net-status")]
     build_network_monitor()?;
     Ok(())

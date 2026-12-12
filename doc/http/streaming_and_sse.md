@@ -24,12 +24,9 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 Each Rust block is an independent `src/main.rs`; `cargo check` compiles it.
 Sending examples need a server at `http://127.0.0.1:8080` with the stated route.
@@ -52,12 +49,11 @@ one terminal error followed by permanent EOF. This supervision needs the SDK
 runtime to stay alive and receive scheduling time, and network I/O needs the
 opening runtime to stay alive. With every timeout disabled, a retained stream
 can keep `drain()` waiting until consumption, drop or cancellation ends it.
-Open the stream inside an active Tokio runtime with I/O and time drivers enabled.
-An already opened SDK stream can be polled on another executor without entering
-Tokio on that consuming thread, provided the opening runtime remains alive and
-drives I/O. This does not make stream opening or client shutdown independent of
-Tokio. A current-thread runtime must keep being driven; retaining its value alone
-does not run its I/O driver. See the [runtime requirements](README.md#start-here).
+Open the stream in the [request runtime](README.md#start-here) with I/O and
+time drivers enabled. You can then poll the stream on another executor as
+long as the opening runtime stays alive and drives I/O. A current-thread
+runtime needs to keep running to drive I/O. Client shutdown has a separate
+[cleanup contract](lifecycle.md).
 Custom streams passed to HttpStreamResponse::new retain their own lifecycle rules.
 
 `max_response_bytes` limits buffered responses only. Raw stream consumers can count delivered bytes to limit the total response. The SSE decoder takes a separate per-event limit.

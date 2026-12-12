@@ -525,7 +525,7 @@ async fn tcp_failure_retains_original_io_source() -> TestResult {
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(1))
         .ok_or("invalid deadline")?;
-    let outcome = race_tcp_addresses(
+    let outcome = crate::module::tcp_transport::race_tcp_addresses(
         VecDeque::from([SocketAddr::from(([127, 0, 0, 1], 12345))]),
         |_| async {
             Err::<(), _>(IoError::new(
@@ -536,8 +536,7 @@ async fn tcp_failure_retains_original_io_source() -> TestResult {
         deadline,
     )
     .await;
-    let failure = outcome.err().ok_or("TCP failure was accepted")?;
-    let error = failure.error();
+    let error = outcome.err().ok_or("TCP failure was accepted")?;
     if error.io_kind() != Some(ErrorKind::ConnectionRefused)
         || error
             .source()

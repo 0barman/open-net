@@ -5,31 +5,28 @@
 See [message and request retries](retry.md) for shared schedules, per-operation
 policies, wire request identity and factory-backed replay.
 
-`ws-client` uses rustls for `wss://` connections, but `open-net` does not select
-or install a cryptographic provider. The application must add a compatible rustls
-provider and inject it into the WebSocket `NetworkConfig` before creating the
-engine, or install its chosen process provider first.
+The `ws-client` feature prepares a TLS connector when the engine starts.
+Choose a cryptographic provider even if the first connection uses `ws://`.
+Pass the provider in the WebSocket `NetworkConfig` or install a process-wide
+provider before creating the engine.
 
 Create a consumer with `cargo new websocket-example` and run the dependency
 commands below in that crate. Each Rust block is a complete independent `src/main.rs` program.
-`cargo check` verifies compilation; `cargo run` executes the selected example.
-Only examples calling `connect` need a reachable WebSocket server. Configuration
-validation and named-client creation alone do not connect to a server.
+Use `cargo check` to compile a program and `cargo run` to execute it.
+Examples that establish a session need a reachable WebSocket server.
 
 ## First client with an explicit provider
 
-The provider is application-owned. The example below uses `rustls-openssl`; a
-ring or AWS-LC provider can be supplied through the same
-`Arc<open_net::tls::CryptoProvider>` API.
+The application supplies an `Arc<open_net::tls::CryptoProvider>`. The
+following commands install the dependencies used by the examples.
 
 ```sh
 cargo add open-net --no-default-features --features ws-client
 cargo add rustls-openssl --no-default-features --features tls12
-cargo add tokio --features macros,rt-multi-thread
+cargo add tokio --features macros,rt-multi-thread,time
 ```
 
-Install the chosen provider's build prerequisites; the OpenSSL example's setup
-is described in [TLS providers](../tls.md#build-requirements-for-the-openssl-example).
+Check the provider's [build requirements](../tls.md#build-requirements).
 Replace `wss://example.com/stream` with your server's actual endpoint. A named
 client owns connection workers; a session represents a logical connection that
 may reconnect according to its policy. `clone()` shares handles and lifecycle
@@ -151,7 +148,19 @@ async fn main() -> Result<(), NetError> {
 it does not install or resolve a process-wide default. The explicit provider
 takes precedence over a provider installed by the host application.
 
-## Reusing named clients
+## Client and session operations
+
+### Reusing named clients
+
+Register a client on `OpenNet` before opening a session. Registration starts
+the client's workers. The client stays disconnected until you open a session.
+The engine retains the registration when application handles are dropped.
+
+| Registration method | Client settings | Network policy |
+| --- | --- | --- |
+| `create_ws_client(name)` | Defaults | Engine policy |
+| `create_ws_client_with_config(name, config)` | Supplied `WebSocketClientConfig` | Engine policy |
+| `create_ws_client_with_network_config(name, config, network)` | Supplied `WebSocketClientConfig` | Complete per-client `NetworkConfig` |
 
 Use `get_or_create_ws_client_with_config` when several application paths share
 one logical client name. The configuration is applied only when the name is
@@ -171,9 +180,68 @@ registry name. Destroy the registration before reusing the name. A lookup or
 get-or-create call is not a way to reopen a closed handle. Once the name is
 reused, old clones still refer to the old closed instance.
 
-Closing a session ends that session; client shutdown ends its workers; engine
-shutdown closes all of that engine's registered clients and waits for its owned
-resources. See [engine shutdown](../lifecycle.md) for the complete boundary.
+### Opening, using and closing a session
+
+A client and all its clones share one active session slot. A second session
+returns `SessionAlreadyExists`. After client shutdown, starting a session
+returns `Closed`. Keep the `Session` owner alive while sending and receiving.
+Dropping it requests cancellation even if senders or subscriptions survive.
+
+| Call | What to expect |
+| --- | --- |
+| `client.connect(options).await` | Waits for an established connection. Accepts a URL or `ConnectOptions`. |
+| `client.start_session(options, journal).await` | Returns after admission. Use `watch_state()` to observe progress and `wait_connected().await` for readiness or connection failure. Pass `None` to skip the journal. |
+| `session.sender().send(message).await` | Waits for capacity and the local write. Default sends reject a disconnected session. Check a peer reply separately. |
+| `sender.enqueue(message).await` | Returns a receipt on admission. Await `receipt.written()` for the local write result. A rejected submission retains the message in `EnqueueError`. |
+| `session.take_messages()` | Takes the default bounded inbox once. Returns `None` if already taken or disabled. Dropping the receiver removes that subscription. |
+| `inbox.recv().await` | Returns `Ok(Some(item))` for a message, `Ok(None)` when the stream ends or a `ReceiveError` on failure. Use `item.message()` for the application payload. |
+| `session.close().await` | On an established connection, waits for the peer's Close reply. A silent peer can cause `TimedOut` at `Close`. The client can start another session after cleanup. |
+| `session.cancel()` and `session.closed().await` | Request cancellation, then wait for cleanup and the terminal result. Cancellation can return an error from `closed()`. |
+
+### Send and verify a text echo
+
+Pass the URL of a WebSocket peer that echoes the first text message and
+answers the Close frame, for example `cargo run -- ws://127.0.0.1:8081`.
+The ten-second deadline covers registration, connection, the echo exchange
+and session close. The host awaits [engine shutdown](../lifecycle.md)
+separately, even if the exchange fails or times out.
+
+```rust,no_run
+use open_net::network::{NetworkConfig, TlsConfig};
+use open_net::{BoxError, OpenNet};
+use std::{sync::Arc, time::Duration};
+
+async fn exchange(net: &OpenNet, url: &str) -> Result<(), BoxError> {
+    let client = net.create_ws_client("echo").await?;
+    let mut session = client.connect(url).await?;
+    let mut inbox = session.take_messages().ok_or("missing initial inbox")?;
+    let text = "hello";
+    session.sender().send(text).await?;
+    let reply = inbox.recv().await?.ok_or("peer closed before the echo")?;
+    if reply.message().and_then(|message| message.as_text()) != Some(text) {
+        return Err("unexpected echo".into());
+    }
+    session.close().await?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), BoxError> {
+    let url = std::env::args_os()
+        .nth(1)
+        .ok_or("provide a WebSocket echo URL")?
+        .into_string()
+        .map_err(|_| "expected a UTF-8 URL")?;
+    let tls = TlsConfig::default()
+        .with_crypto_provider(Arc::new(rustls_openssl::default_provider()));
+    let net = OpenNet::new_with_network_config(NetworkConfig::default().with_tls(tls))?;
+    let result = tokio::time::timeout(Duration::from_secs(10), exchange(&net, &url)).await;
+    let shutdown = net.shutdown().await;
+    result??;
+    shutdown?;
+    Ok(())
+}
+```
 
 ## `OpenNet::get_or_create_ws_client_with_config()`
 
@@ -251,7 +319,9 @@ async fn main() -> Result<(), NetError> {
             WebSocketClientConfig::default(),
         )
         .await?;
-    assert_eq!(client.id(), reused.id());
+    if client.id() != reused.id() {
+        return Err(std::io::Error::other("expected the same named client").into());
+    }
 
     net.destroy_ws_client_if_exists("market-feed").await?;
     net.destroy_ws_client_if_exists("market-feed").await?;
@@ -294,10 +364,10 @@ mean all errors are suppressed.
 
 ### Errors and behavior
 
-Creation and destruction already in progress are awaited before completing the
-cleanup. The SDK owns worker retirement, so this future needs no caller Tokio
-runtime. Cancelling its wait does not cancel cleanup already accepted or free the
-name before the workers exit. An error does not certify successful retirement.
+The SDK waits for any creation or destruction in progress and retires the workers.
+The caller can await this future without running its own async runtime.
+Cancelling the wait leaves accepted cleanup in progress. The name stays reserved
+until the workers exit. An error does not certify successful retirement.
 
 This operation addresses a name, not a particular saved handle. Coordinate new
 creators with cleanup: a future caller can create that name again, and another
@@ -326,6 +396,52 @@ async fn main() -> open_net::Result<()> {
 }
 ```
 
+## Retry a rejected WebSocket upgrade
+
+For an endpoint that can temporarily reject a valid credential, pass the
+relevant HTTP statuses to `start_session_with_upgrade_retry_statuses`.
+The session copies the list and applies it on both its initial handshake
+and later reconnects. By default, the SDK retries HTTP rejections with
+status 408, 429, or 5xx when the reconnect policy permits. An empty list
+uses those defaults. Proxy CONNECT, TLS and provider errors retain their
+own classifications.
+
+```rust,no_run
+use open_net::network::{NetworkConfig, TlsConfig};
+use open_net::{NetError, OpenNet, StatusCode};
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> Result<(), NetError> {
+    let network = NetworkConfig::default().with_tls(
+        TlsConfig::default().with_crypto_provider(Arc::new(rustls_openssl::default_provider())),
+    );
+    let net = OpenNet::new_with_network_config(network)?;
+    let client = net.create_ws_client("chat").await?;
+    let work = async {
+        let session = client.start_session_with_upgrade_retry_statuses(
+            "wss://example.com/chat",
+            None,
+            &[StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN],
+        ).await?;
+        session.wait_connected().await?;
+        session.close().await
+    }.await;
+    work.and(net.shutdown().await)
+}
+```
+
+The method returns once the SDK accepts the session. Use `wait_connected()`
+to wait for an established connection. To observe each attempt from startup,
+pass `Some(JournalOptions::default())`, take the journal and drain it while
+the session runs. `AttemptFailed` carries the retry decision and `Established`
+identifies a successful handshake. Backoff, retry limits, deadlines and
+cancellation still apply. A terminal 403 rejection is available through
+`session.closed().await` as a `NetError`. Its `http_status()` retains 403
+even when `kind()` is `RetryExhausted`. Attempts reuse the session URL. If
+the server requires a new token in its query string, start a new session
+with that URL.
+
 ## Recovering an active connection
 
 When an application detects a fault, keep the `ConnectionId` on which it
@@ -350,6 +466,80 @@ that ID. The handle resumes on the next connection with a fresh streak and
 retains its cumulative counters. Write and matcher errors follow the
 configured `failure_action`. Use `start_application_heartbeat` for a loop
 whose `Stop` action ends probing while the session stays active.
+
+## Periodic business probes and response freshness
+
+Use `Session::start_freshness_heartbeat` when the next probe is due even if the
+previous one has no reply. The handle schedules an immediate probe on each new
+physical connection. While a local write is pending it continues checking
+freshness and receiving replies. Missed timer intervals during suspension are
+skipped. The send timeout covers local admission and writing.
+
+The following example uses a text `ping`/`pong` business protocol and recovers
+after the active connection's latest reply becomes more than 120 seconds old. Set the session's
+initial inbox to `DiscardUnmatched` if only the matcher consumes messages. An
+application using the default inbox can take and drain it before starting the
+monitor.
+
+```rust,no_run
+use open_net::network::{NetworkConfig, TlsConfig};
+use open_net::ws::{ConnectOptions, FreshnessHeartbeatConfig, InitialMessages, Message};
+use open_net::{NetError, OpenNet};
+use std::{sync::Arc, time::Duration};
+
+#[tokio::main]
+async fn main() -> Result<(), NetError> {
+    let network = NetworkConfig::default().with_tls(
+        TlsConfig::default().with_crypto_provider(Arc::new(rustls_openssl::default_provider())),
+    );
+    let net = OpenNet::new_with_network_config(network)?;
+    let client = net.create_ws_client("chat").await?;
+    let work = async {
+        let mut options = ConnectOptions::new("wss://example.com/chat");
+        options.initial_messages = InitialMessages::DiscardUnmatched;
+        let session = client.start_session(options, None).await?;
+        let config = FreshnessHeartbeatConfig::new(Duration::from_millis(9900), "ping", |incoming| {
+            incoming.message().and_then(Message::as_text) == Some("pong")
+        }).with_send_timeout(Duration::from_secs(5));
+        let mut heartbeat = session.start_freshness_heartbeat(config)?;
+        while let Some(tick) = heartbeat.next_tick().await? {
+            if let (Some(id), Some(age)) = (tick.connection_id(), tick.last_match_age()) {
+                if tick.last_match().is_some_and(|(source, _)| source == id)
+                    && age > Duration::from_secs(120)
+                {
+                    session.reconnect_if_current(id).await?;
+                }
+            }
+        }
+        session.close().await
+    }.await;
+    work.and(net.shutdown().await)
+}
+```
+
+The matcher sees text and binary business messages on the client's data callback
+pool. Return promptly so the bounded subscription can keep up. A matcher already
+running when the handle stops can finish, and its result is discarded. The
+snapshot records the SDK receive time,
+the source connection ID, and the total number of accepted replies. Before the
+first match, `last_match()` and `last_match_age()` return `None`. Reconnecting
+preserves the last accepted reply and its original ID. A late match from a
+retired connection cannot refresh the new connection. Age includes time spent
+suspended and reports zero when the wall clock moves behind the receive time.
+
+On return to the foreground, use `heartbeat.snapshot()` for an immediate
+decision. Pass its current connection ID to `heartbeat.probe_if_current(id)`
+for one extra write, or to `session.reconnect_if_current(id)` for recovery.
+Manual probes leave the periodic schedule intact. `stop()` and dropping the
+handle end monitoring. The application can continue using the session.
+
+`next_tick()` reports `ObservationLagged` at the `Dispatch` stage when the
+application falls behind its checkpoint queue. Resume with a fresh checkpoint
+on the next call. Loss on the matcher's receive subscription ends monitoring
+with `ObservationLagged` at the `Receive` stage. In both cases the application
+can distinguish missing local observations from a remote peer going silent.
+If the matcher unwinds, `next_tick()` reports `CallbackPanicked` and ordinary
+session traffic can continue.
 
 ## Control heartbeats and bounded recovery
 
@@ -376,12 +566,10 @@ session's separate reconnect policy. Old-connection or unrelated Pong payloads
 do not acknowledge the current probe. Recovery yields to close/cancellation and
 control work; it is not a blocking sleep in an application callback.
 
-Ping write retry is narrower than a general network retry. Only a
-`WriteBufferFull` that returns the exact attempted Ping is safe to retry. The SDK
-flushes previously buffered frames, then retries that Ping. An ordinary I/O error,
-a write timeout or unknown delivery does not permit a duplicate write on the
-same connection; that connection is retired. Recovery probes use their bounded
-recovery policy, rather than multiplying it by normal-Ping write retries.
+The SDK retries a Ping only when a full write buffer rejects that exact frame
+before accepting it. It flushes the buffered frames before retrying. An I/O
+error, write timeout or unknown delivery retires the connection. Recovery
+probes follow their own budget and do not use the normal Ping write retries.
 
 ### Large messages, backpressure, and heartbeat deadlines
 
@@ -633,14 +821,14 @@ Default/direct mode never reads proxy environment variables. Proxy credentials
 belong to the CONNECT request and are removed from the target WebSocket
 handshake. Configuration Debug output redacts credentials.
 
-`http_connect(url, Some(auth))` now returns `InvalidConfig` before any network
+`http_connect(url, Some(auth))` returns `InvalidConfig` before any network
 connection. Use `https_connect` for encrypted proxy authentication, or
 `http_connect_with_auth_policy(..., ProxyAuthTransportPolicy::AllowPlaintext)`
 for an explicit plaintext exception. Neither localhost/private addresses nor
 a WSS target exempt authentication from the default policy.
 
-`NetworkConfig::with_tls` continues to configure target WSS only; its roots,
-provider and client identity are not inherited by proxy TLS. HTTPS proxy
+`NetworkConfig::with_tls` configures only the target WSS session. Proxy TLS has
+its own roots, provider and client identity. HTTPS proxy
 verification uses the proxy URL's host and fails without sending Basic
 credentials when the certificate is invalid. There is no HTTP downgrade or
 direct fallback. HTTPS proxying to a `ws://` target protects only the
@@ -657,8 +845,8 @@ Per-client `NetworkConfig` replaces TLS, proxy and network-status settings
 together. To change only routing, clone an existing policy and call `with_proxy`.
 Starting from `NetworkConfig::default()` would also discard its explicit provider
 and other settings. HTTP clients do not inherit this WebSocket policy.
-See [WebSocket proxy migration](../ws_proxy_migration.md) for compatibility
-details, private proxy roots, explicit plaintext examples and connection stages.
+See [WebSocket proxy authentication](proxy.md) for private proxy roots,
+plaintext exceptions and connection stages.
 
 ### Example
 
@@ -693,3 +881,12 @@ async fn main() -> open_net::Result<()> {
     net.shutdown().await
 }
 ```
+
+## Closing a session
+
+On an established connection, `Session::close()` and `Session::close_with()`
+wait for the peer's Close frame. The first close request sets the outgoing
+frame and deadline for all callers. Set `WebSocketClientConfig::close_timeout`
+to bound the wait and I/O cleanup. A silent peer can cause `TimedOut` at
+the `Close` stage. To interrupt the connection immediately, call
+`Session::cancel()` and then await `Session::closed()` to observe completion.

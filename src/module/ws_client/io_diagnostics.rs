@@ -1,16 +1,67 @@
 //! Physical-connection diagnostics, independent of the winning terminal cause.
 
+use crate::error::{ErrorKind, ErrorStage, NetError};
 use crate::ws::{IoEndKind, PeerClose};
 use futures_util::Sink;
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use tokio_tungstenite::tungstenite::{error::ProtocolError, Error as WsError, Message};
+use tokio_util::sync::CancellationToken;
 
-/// Each ActiveIo owns a fresh cell. The reader stores its first decoded Close
-/// before awaiting the writer. The worker snapshots only after joining both
-/// tasks, so queue pressure, cancellation and write failures cannot erase it.
-pub(crate) type PeerCloseObservation = OnceLock<PeerClose>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseInitiator {
+    Local,
+    Peer,
+}
+
+/// One handshake per physical connection. Only the initiator asks the writer
+/// to send a Close (or flush the peer-initiated automatic reply).
+#[derive(Default)]
+pub(crate) struct CloseHandshake {
+    pub(crate) peer: OnceLock<PeerClose>,
+    pub(crate) initiator: OnceLock<CloseInitiator>,
+    pub(crate) local_flushed: CancellationToken,
+    outcome: OnceLock<Result<(), NetError>>,
+    ended: CancellationToken,
+}
+
+impl CloseHandshake {
+    fn finish(&self, result: Result<(), NetError>) {
+        let _ = self.outcome.set(result);
+        self.ended.cancel();
+    }
+
+    pub(crate) fn finish_read(&self, error: &NetError, end: IoEndKind) {
+        let result = if end == IoEndKind::PeerClose {
+            Ok(())
+        } else {
+            Err(error.clone().with_stage(ErrorStage::Close))
+        };
+        self.finish(result);
+    }
+
+    pub(crate) fn writer_failed(&self, error: &NetError, kind: IoEndKind) {
+        let mut context = error.context().clone();
+        context.io_end.get_or_insert(kind);
+        self.finish(Err(error.clone().with_context(context)));
+    }
+
+    pub(crate) fn writer_gone(&self) -> NetError {
+        self.outcome
+            .get()
+            .and_then(|r| r.as_ref().err())
+            .cloned()
+            .unwrap_or_else(|| NetError::from(ErrorKind::Closed).with_stage(ErrorStage::Close))
+    }
+
+    pub(crate) async fn result(&self) -> Result<(), NetError> {
+        self.ended.cancelled().await;
+        self.outcome.get().cloned().unwrap_or_else(|| {
+            Err(NetError::from(ErrorKind::Internal).with_stage(ErrorStage::Close))
+        })
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct ConnectionTerminationDetails {
@@ -162,6 +213,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_close_preserves_a_business_write_failure_when_worker_events_are_full(
+    ) -> TestResult {
+        use crate::module::ws_client::{
+            active_io::ActiveIo, heartbeat_state::HeartbeatState, io_event::IoEvent,
+            v2_test_support as fixture, write::write_loop_context::WriteLoopContext,
+            ws_write::run_write_loop,
+        };
+        use std::{sync::Arc, time::Duration};
+        use tokio::{sync::mpsc, time::Instant};
+
+        let runtime = fixture::runtime(
+            Default::default(),
+            crate::ws::ResponseRouting::Disabled,
+            true,
+        )
+        .await?;
+        let request = fixture::sender(&runtime)
+            .message(crate::ws::Message::text("write-before-close"))
+            .try_enqueue()
+            .map_err(|e| e.into_error())?;
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let (io_event_tx, mut events) = mpsc::channel(1);
+        io_event_tx.try_send(IoEvent::ReadEnded {
+            generation: 0,
+            error: NetError::from(ErrorKind::Closed),
+            kind: IoEndKind::Other,
+        })?;
+        let handshake = Arc::new(CloseHandshake::default());
+        let cancel = CancellationToken::new();
+        let writer = tokio::spawn(run_write_loop(
+            ResetSink(FailAt::Flush),
+            WriteLoopContext {
+                handshake: Arc::clone(&handshake),
+                cancel_domain_gate: None,
+                queue: runtime.queue.clone(),
+                urgent_queue: runtime.urgent_queue.clone(),
+                control_rx,
+                pending_requests: runtime.pending.clone(),
+                io_event_tx,
+                generation: 1,
+                cancel: cancel.clone(),
+                data_frame_payload_size: None,
+                max_write_buffer_size: 4 * 1024 * 1024,
+                control_write_timeout: Duration::from_secs(1),
+                data_frame_write_timeout: Duration::from_secs(1),
+                heartbeat_config: None,
+                heartbeat: Arc::new(HeartbeatState::new(1)),
+            },
+            CancellationToken::new(),
+        ));
+        let active = ActiveIo {
+            handshake,
+            generation: 1,
+            cancel: cancel.clone(),
+            control_tx,
+            read_handle: tokio::spawn(async {}),
+            write_handle: writer,
+        };
+        let budget = Duration::from_secs(1);
+        let error = tokio::time::timeout(budget, request.written())
+            .await?
+            .expect_err("injected write reset");
+        check_eq!(error.kind(), ErrorKind::DeliveryUnknown)?;
+        // The original terminal event cannot reach the worker until this test
+        // drains its lane. Closing must still see the actual failure.
+        let error = tokio::time::timeout(
+            budget,
+            active.close_handshake(None, Instant::now() + budget),
+        )
+        .await?
+        .expect_err("closing a failed writer");
+        check_eq!(error.kind(), ErrorKind::DeliveryUnknown)?;
+        check_eq!(error.context().stage, Some(ErrorStage::Write))?;
+        check_eq!(error.context().io_end, Some(IoEndKind::ConnectionReset))?;
+        check!(matches!(
+            events.try_recv()?,
+            IoEvent::ReadEnded { generation: 0, .. }
+        ))?;
+        cancel.cancel();
+        active.write_handle.await?;
+        active.read_handle.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn close_reply_flush_reset_reaches_write_ended_before_error_details_are_lost(
     ) -> TestResult {
         use crate::module::ws_client::{
@@ -186,6 +322,7 @@ mod tests {
             run_write_loop(
                 ResetSink(FailAt::Flush),
                 WriteLoopContext {
+                    handshake: Default::default(),
                     cancel_domain_gate: None,
                     queue: PriorityWriteQueue::new(1, 64)?,
                     urgent_queue: PriorityWriteQueue::new(1, 64)?,

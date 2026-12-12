@@ -19,15 +19,14 @@ use crate::module::ws_client::client_command::ClientCommand;
 use crate::module::ws_client::connect_target::ConnectTarget;
 use crate::module::ws_client::connection_session::ConnectionSession;
 use crate::module::ws_client::heartbeat_state::HeartbeatState;
-use crate::module::ws_client::io_diagnostics::{
-    ConnectionTerminationDetails, PeerCloseObservation,
-};
+use crate::module::ws_client::io_diagnostics::{CloseHandshake, ConnectionTerminationDetails};
 use crate::module::ws_client::io_event::IoEvent;
 use crate::module::ws_client::listener_store::ListenerStore;
 use crate::module::ws_client::native_pending::NativePending;
 use crate::module::ws_client::native_task_observer::NativeTaskObserver;
 use crate::module::ws_client::read::read_loop_context::ReadLoopContext;
 use crate::module::ws_client::session_runtime::SessionRuntime;
+#[cfg(test)]
 use crate::module::ws_client::write::control_message::ControlMessage;
 use crate::module::ws_client::write::priority_write_queue::PriorityWriteQueue;
 use crate::module::ws_client::write::write_loop_context::WriteLoopContext;
@@ -38,7 +37,7 @@ use crate::ws::{ConnectionId, TaskEndCause};
 use crate::ws::{IoEndKind, PeerClose, RetryDecision};
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
-use socket2::{SockRef, TcpKeepalive};
+use socket2::SockRef;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -656,11 +655,11 @@ impl WSClientWorker {
                 if let Some(quality) = runtime.quality_context() {
                     heartbeat.bind_quality(quality, runtime.client_id.as_u64(), runtime.id.as_u64());
                 }
-                let peer_close = Arc::new(PeerCloseObservation::new());
+                let handshake = Arc::new(CloseHandshake::default());
                 let read_handle = spawn(run_read_loop(
                     read,
                     ReadLoopContext {
-                        peer_close: Arc::clone(&peer_close),
+                        handshake: Arc::clone(&handshake),
                         control_tx: control_tx.clone(),
                         runtime: Arc::clone(&runtime),
                         io_event_tx: self.io_event_tx.clone(),
@@ -672,6 +671,7 @@ impl WSClientWorker {
                 let write_handle = spawn(run_write_loop(
                     write,
                     WriteLoopContext {
+                        handshake: Arc::clone(&handshake),
                         cancel_domain_gate: Some(cancel_domain_gate),
                         queue: Arc::clone(&self.queue),
                         urgent_queue: Arc::clone(&self.urgent_queue),
@@ -690,7 +690,7 @@ impl WSClientWorker {
                     write_retirement,
                 ));
                 self.active_io = Some(ActiveIo {
-                    peer_close,
+                    handshake,
                     generation,
                     cancel,
                     control_tx,
@@ -1160,9 +1160,9 @@ impl WSClientWorker {
 
     /// 停止并移除当前连接代的读写任务。
     ///
-    /// `graceful` 为 `true` 时，一个 `close_timeout` 总预算覆盖 Close 入队、写侧确认及
+    /// `graceful` 为 `true` 时，一个 `close_timeout` 总预算覆盖双方 Close 握手和
     /// 读写任务协作退出。预算尾部会预留不超过 100ms 给取消后的任务清理，避免 Close
-    /// 尝试耗尽全部时间后立即 abort。确认不代表对端完成关闭握手。最终 abort 后仍等待
+    /// 尝试耗尽全部时间后立即 abort。最终 abort 后仍等待
     /// task 析构，使 writer 手中请求的 drop fallback 能报告 `DeliveryUnknown`。
     ///
     /// # 参数
@@ -1190,14 +1190,6 @@ impl WSClientWorker {
                 result: Ok(()),
             };
         };
-        let ActiveIo {
-            peer_close,
-            generation,
-            cancel,
-            control_tx,
-            mut read_handle,
-            mut write_handle,
-        } = active;
         let started_at = Instant::now();
         let mut result = Ok(());
         let deadline = match requested_deadline
@@ -1221,50 +1213,42 @@ impl WSClientWorker {
             None => deadline,
         };
 
-        if graceful && generation == self.generation && result.is_ok() {
-            // Keep a real tail budget for cancellation cleanup even when a data-frame
-            // write prevents the writer from observing this command in time.
-            let graceful_result = tokio::time::timeout_at(graceful_deadline, async {
-                let (done_tx, done_rx) = oneshot::channel();
-                control_tx
-                    .send(ControlMessage::CloseWith {
-                        frame,
-                        deadline: graceful_deadline,
-                        reply: done_tx,
-                    })
-                    .await
-                    .map_err(|_| {
-                        NetError::from(crate::error::ErrorKind::Closed)
-                            .with_stage(crate::error::ErrorStage::Close)
-                    })?;
-                done_rx.await.map_err(|_| {
-                    NetError::from(crate::error::ErrorKind::Closed)
-                        .with_stage(crate::error::ErrorStage::Close)
-                })?
-            })
-            .await;
-            match graceful_result {
-                Ok(Ok(())) => {
-                    crate::log_s!(LogType::WSC; "ws.worker.stop_active_io_with_close", "state|generation", "close_write_acknowledged", generation)
+        if graceful && active.generation == self.generation && result.is_ok() {
+            use crate::error::{ErrorKind, ErrorStage};
+            result = tokio::select! {
+                biased;
+                _ = active.cancel.cancelled() => Err(NetError::from(ErrorKind::Cancelled).with_stage(ErrorStage::Close)),
+                _ = self.shutdown.cancelled(), if requested_deadline.is_some() => {
+                    Err(NetError::from(ErrorKind::Cancelled).with_stage(ErrorStage::Close))
                 }
-                Ok(Err(error)) => {
-                    crate::log_s!(LogType::WSC; "ws.worker.stop_active_io_with_close", "state|generation|error", "close_write_failed", generation, format!("{:?}/{:?}", error.kind(), error.context().stage));
-                    result = Err(error);
+                handshake = tokio::time::timeout_at(graceful_deadline, active.close_handshake(frame, graceful_deadline)) => {
+                    match handshake {
+                        Ok(outcome) => outcome,
+                        // Both Close frames have crossed. A client can release the
+                        // transport if the server has not yet closed its TCP side.
+                        Err(_) if active.handshake.local_flushed.is_cancelled() && active.handshake.peer.get().is_some() => Ok(()),
+                        Err(_) => Err(NetError::from(ErrorKind::TimedOut).with_stage(ErrorStage::Close)),
+                    }
                 }
-                Err(_) => {
-                    crate::log_s!(LogType::WSC; "ws.worker.stop_active_io_with_close", "state|generation", "graceful_close_timed_out", generation);
-                    result = Err(NetError::from(crate::error::ErrorKind::TimedOut)
-                        .with_stage(crate::error::ErrorStage::Close));
-                }
-            }
+            };
         }
 
+        let ActiveIo {
+            handshake,
+            generation,
+            cancel,
+            read_handle,
+            write_handle,
+            ..
+        } = active;
         // Give both loops a chance to observe cancellation. In particular, this lets the
         // writer complete the request currently held outside the queue instead of merely
         // dropping its oneshot sender and surfacing `EngineDropped` to the caller.
         cancel.cancel();
-        let joined = tokio::time::timeout_at(deadline, async {
-            let (read_result, write_result) = tokio::join!(&mut read_handle, &mut write_handle);
+        let read_abort = read_handle.abort_handle();
+        let write_abort = write_handle.abort_handle();
+        let join = async move {
+            let (read_result, write_result) = tokio::join!(read_handle, write_handle);
             if let Err(error) = read_result {
                 crate::log_e!(LogType::WSC; "ws.worker.stop_active_io_with_close", "task|error", "read", crate::common::log::summary::error(&error));
                 return Err(NetError::with_source(crate::error::ErrorKind::Internal, error)
@@ -1276,24 +1260,22 @@ impl WSClientWorker {
                     .with_stage(crate::error::ErrorStage::Close));
             }
             Ok(())
-        })
-        .await;
-        if joined.is_err() {
-            crate::log_s!(LogType::WSC; "ws.worker.stop_active_io_with_close", "state|generation", "cooperative_stop_timed_out_aborting_io", generation);
-            read_handle.abort();
-            write_handle.abort();
-            let _ = tokio::join!(read_handle, write_handle);
-            if result.is_ok() {
-                result = Err(NetError::from(crate::error::ErrorKind::TimedOut)
-                    .with_stage(crate::error::ErrorStage::Close));
-            }
-        } else if result.is_ok() {
-            if let Ok(join_result) = joined {
-                result = join_result;
+        };
+        tokio::pin!(join);
+        match tokio::time::timeout_at(deadline, &mut join).await {
+            Ok(joined) => result = result.and(joined),
+            Err(_) => {
+                crate::log_s!(LogType::WSC; "ws.worker.stop_active_io_with_close", "state|generation", "cooperative_stop_timed_out_aborting_io", generation);
+                read_abort.abort();
+                write_abort.abort();
+                // Resume this join: it may already hold one completed task.
+                let _ = join.await;
+                result = result.and(Err(NetError::from(crate::error::ErrorKind::TimedOut)
+                    .with_stage(crate::error::ErrorStage::Close)));
             }
         }
         let peer_close = if generation == self.generation {
-            peer_close.get().cloned()
+            handshake.peer.get().cloned()
         } else {
             None
         };
@@ -1630,10 +1612,7 @@ fn configure_tcp_socket(
         }
     }
     if let Some(config) = config {
-        let keepalive = TcpKeepalive::new()
-            .with_time(config.idle)
-            .with_interval(config.interval);
-        if let Err(error) = socket.set_tcp_keepalive(&keepalive) {
+        if let Err(error) = crate::module::tcp_transport::keepalive::apply(crate::module::transport::tcp_ref(stream), config) {
             crate::log_e!(LogType::WSC; "ws.worker.configure_tcp_socket", "option|error", "tcp_keepalive", crate::common::log::summary::error(&error));
         } else {
             crate::log_s!(LogType::WSC; "ws.worker.configure_tcp_socket", "option|state", "tcp_keepalive", "applied");

@@ -1,4 +1,5 @@
-use open_net::{
+use super::test_support::in_isolated_process;
+use crate::{
     log_e, log_r, log_s, log_t, LogInfo, LogLevel, LogSubscription, LogType, OpenNetLogger,
 };
 use std::io;
@@ -7,7 +8,6 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
 const WAIT: Duration = Duration::from_secs(3);
 
 fn receive(receiver: &Receiver<LogInfo>) -> LogInfo {
@@ -35,7 +35,9 @@ impl Drop for NotifyDrop {
 
 #[test]
 fn typed_filter_ignores_spoofed_tags_and_preserves_record_fields() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_isolated_process().unwrap() {
+        return;
+    }
     let (_subscription, records) = subscribe(&[LogType::WSC, LogType::Common]);
     log_t!(LogType::HTTP; "O_WSC-spoof");
     log_t!(LogType::WSS; "O_WSC-spoof");
@@ -65,7 +67,9 @@ fn typed_filter_ignores_spoofed_tags_and_preserves_record_fields() {
 
 #[test]
 fn macros_skip_disabled_arguments_and_evaluate_enabled_arguments_once() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_isolated_process().unwrap() {
+        return;
+    }
     let calls = AtomicUsize::new(0);
     log_t!(LogType::WSC; { calls.fetch_add(1, AtomicOrdering::SeqCst); "disabled" }, "value", calls.fetch_add(1, AtomicOrdering::SeqCst));
     assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
@@ -85,7 +89,9 @@ fn macros_skip_disabled_arguments_and_evaluate_enabled_arguments_once() {
 
 #[test]
 fn explicit_state_levels_preserve_legacy_syntax_and_lazy_evaluation() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_isolated_process().unwrap() {
+        return;
+    }
     let types = AtomicUsize::new(0);
     let levels = AtomicUsize::new(0);
     let payloads = AtomicUsize::new(0);
@@ -108,7 +114,7 @@ fn explicit_state_levels_preserve_legacy_syntax_and_lazy_evaluation() {
         Box::new(move |record| {
             let _ = sender.send(record);
         }),
-        open_net::LogSubscriptionOptions::new(&[LogType::WSC]).with_max_level(LogLevel::Key),
+        crate::LogSubscriptionOptions::new(&[LogType::WSC]).with_max_level(LogLevel::Key),
     )
     .unwrap();
     emit(LogType::HTTP, LogLevel::Key);
@@ -157,7 +163,9 @@ fn explicit_state_levels_preserve_legacy_syntax_and_lazy_evaluation() {
 
 #[test]
 fn subscriptions_are_independent_and_dropping_releases_idle_callback() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_isolated_process().unwrap() {
+        return;
+    }
     let (first, first_records) = subscribe(&[LogType::WSC]);
     let (_second, second_records) = subscribe(&[LogType::WSC]);
     log_t!(LogType::WSC; "both");
@@ -186,7 +194,9 @@ fn subscriptions_are_independent_and_dropping_releases_idle_callback() {
 
 #[test]
 fn callback_can_unsubscribe_itself_and_recursive_logs_are_suppressed() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_isolated_process().unwrap() {
+        return;
+    }
     let holder = Arc::new(Mutex::new(None::<LogSubscription>));
     let callback_holder = Arc::clone(&holder);
     let evaluated = Arc::new(AtomicUsize::new(0));
@@ -211,7 +221,9 @@ fn callback_can_unsubscribe_itself_and_recursive_logs_are_suppressed() {
 
 #[test]
 fn callback_panics_do_not_stop_later_delivery() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_isolated_process().unwrap() {
+        return;
+    }
     let (sender, receiver) = mpsc::channel();
     let _subscription = OpenNetLogger::register_log_listener(
         Box::new(move |record| {
@@ -232,7 +244,9 @@ fn callback_panics_do_not_stop_later_delivery() {
 
 #[test]
 fn full_queue_is_observable_and_slow_listener_does_not_block_other_listeners() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_isolated_process().unwrap() {
+        return;
+    }
     let (entered_sender, entered_receiver) = mpsc::channel();
     let (release_sender, release_receiver) = mpsc::channel();
     let release_receiver = Mutex::new(release_receiver);
@@ -272,7 +286,9 @@ fn full_queue_is_observable_and_slow_listener_does_not_block_other_listeners() {
 
 #[test]
 fn dropping_a_blocked_callback_does_not_wait_and_worker_exits_after_return() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_isolated_process().unwrap() {
+        return;
+    }
     let (entered_sender, entered_receiver) = mpsc::channel();
     let (release_sender, release_receiver) = mpsc::channel();
     let release_receiver = Mutex::new(release_receiver);
@@ -305,7 +321,9 @@ fn dropping_a_blocked_callback_does_not_wait_and_worker_exits_after_return() {
 
 #[test]
 fn invalid_registration_and_clear_are_explicit() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_isolated_process().unwrap() {
+        return;
+    }
     assert!(
         matches!(OpenNetLogger::register_log_listener(Box::new(|_| {}), &[]), Err(error) if error.kind() == io::ErrorKind::InvalidInput)
     );
@@ -326,7 +344,9 @@ fn invalid_registration_and_clear_are_explicit() {
 
 #[test]
 fn capacity_boundaries_deliver_records_and_release_callbacks() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !in_isolated_process().unwrap() {
+        return;
+    }
     for capacity in [1, 256, 2048, 16_384] {
         let (sender, records) = mpsc::channel();
         let (dropped_sender, dropped_receiver) = mpsc::channel();

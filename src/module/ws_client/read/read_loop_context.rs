@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 /// One physical reader with immutable session authorities installed at startup.
 pub(crate) struct ReadLoopContext {
     pub(crate) runtime: Arc<SessionRuntime>,
-    /// First decoded Close, recorded before awaiting the protocol reply.
-    pub(crate) peer_close: Arc<crate::module::ws_client::io_diagnostics::PeerCloseObservation>,
+    /// Per-connection Close exchange and physical read completion.
+    pub(crate) handshake: Arc<crate::module::ws_client::io_diagnostics::CloseHandshake>,
     /// Automatic Pong and Close flushes use their independent bounded lane.
     pub(crate) control_tx: mpsc::Sender<ControlMessage>,
     pub(crate) io_event_tx: mpsc::Sender<IoEvent>,

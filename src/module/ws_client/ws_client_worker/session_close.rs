@@ -43,6 +43,8 @@ impl WSClientWorker {
                 TerminationReason::Cancelled,
                 Some(Self::cancellation_failure()),
             )
+        } else if self.shutdown.is_cancelled() {
+            (self.shutdown_reason.selected(), self.shutdown_failure())
         } else {
             match stopped.result {
                 Ok(()) => (TerminationReason::LocalClose, None),

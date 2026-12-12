@@ -1,24 +1,16 @@
-# WebSocket HTTPS proxies and authentication migration
+# WebSocket proxies and authentication
 
-The HTTPS CONNECT constructor and proxy authentication transport policy shipped
-in open-net 0.3.3. Version 0.3.2 accepted Basic credentials with an HTTP proxy
-and had no `https_connect` or `RequireTls` policy. These are WebSocket
-proxy contracts; they do not extend the HTTP client's separate proxy API.
+With `ws-client`, use `open_net::network::ProxyConfig` to choose a direct
+connection, an HTTP proxy or an HTTPS proxy. HTTP clients configure proxies
+through the separate [`HttpProxyConfig` API](../http/tls_and_proxy.md#explicit-and-environment-proxies).
 
-This guide covers `open_net::network::ProxyConfig` with the `ws-client` feature.
-HTTP clients use the separate
-[`HttpProxyConfig` API](http/tls_and_proxy.md#explicit-and-environment-proxies);
-this change does not change their proxy policy.
+## Choosing a route
 
-## What changes
-
-`ProxyConfig::http_connect(url, auth)` keeps its signature, but now rejects
-`Some(auth)` with `InvalidConfig` before DNS lookup or TCP connection. The default
-`ProxyAuthTransportPolicy::RequireTls` requires an encrypted connection to the
-proxy whenever Basic credentials are configured. The destination being WSS,
-or the proxy being localhost or a private address, does not bypass that rule.
-
-The following constructors are available:
+The default policy, `ProxyAuthTransportPolicy::RequireTls`, requires an encrypted
+connection to the proxy for Basic authentication. Under this policy,
+`ProxyConfig::http_connect(url, Some(auth))` returns `InvalidConfig` before DNS
+lookup or TCP connection. The rule also applies to local and private proxy
+addresses and to WSS destinations.
 
 ```text
 ProxyConfig::direct() -> ProxyConfig
@@ -28,9 +20,10 @@ ProxyConfig::http_connect_with_auth_policy(url: &str, auth: Option<ProxyBasicAut
 ```
 
 `ProxyConfig::proxy_tls()` returns `Option<&TlsConfig>` for HTTPS proxies.
-`ProxyConfig::auth_transport_policy()` returns `Option<ProxyAuthTransportPolicy>`;
-direct mode returns `None`, and HTTPS proxy mode always returns `RequireTls`.
-The existing endpoint getter continues to return a credential-free normalized URL.
+`ProxyConfig::auth_transport_policy()` returns `Option<ProxyAuthTransportPolicy>`.
+Direct mode returns `None` and HTTPS proxy mode always returns `RequireTls`.
+`ProxyConfig::endpoint()` returns the normalized proxy URL without credentials
+or `None` for a direct connection.
 
 | Configuration | Result |
 | --- | --- |
@@ -38,27 +31,21 @@ The existing endpoint getter continues to return a credential-free normalized UR
 | HTTP proxy with Basic credentials and the default policy | Configuration error |
 | HTTP proxy with Basic credentials and explicit `AllowPlaintext` | Allowed |
 | HTTPS proxy, with or without Basic credentials | Verify proxy TLS, then send CONNECT |
-| Invalid HTTPS proxy certificate or name | Fail; do not send Basic or fall back |
+| Invalid HTTPS proxy certificate or name | Fail without sending credentials or trying another route |
 
 `http_connect` and `http_connect_with_auth_policy` accept only
 `http://host[:port]`, with default port 80. `https_connect` accepts only
-`https://host[:port]`, with default port 443. Endpoints are limited to 2048 bytes;
-embedded credentials, non-root paths, query strings and fragments are rejected.
+`https://host[:port]`, with default port 443. Endpoints are limited to 2048 bytes.
+The client rejects embedded credentials, non-root paths, query strings and fragments.
 Supply credentials using `ProxyBasicAuth::new`, whose username and password are
 each limited to 4096 ASCII bytes without control characters. Usernames cannot
-contain colons. Neither constructor reads proxy environment variables.
+contain colons. These constructors do not read proxy environment variables.
 
-This is a behavioral compatibility change: existing source can still compile
-while authenticated `http_connect` calls now return an error.
+## HTTPS CONNECT
 
-## Recommended migration: HTTPS CONNECT
-
-The proxy must provide a TLS endpoint. Changing only `http://` to `https://` does
-not make a plaintext proxy accept TLS.
-
-Use the application's provider for both roles explicitly, while keeping their
-TLS configurations separate. This complete program constructs clients without
-connecting. Use these dependency settings:
+Use the TLS endpoint provided by the proxy. The program below supplies the
+same cryptographic provider to two independent TLS configurations. It creates
+a client without connecting. Install these dependencies first.
 
 ```sh
 cargo add open-net --no-default-features --features ws-client
@@ -66,9 +53,8 @@ cargo add rustls-openssl --no-default-features --features tls12
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-The examples use a third-party provider;
-see [TLS providers](tls.md) for its build requirements and alternatives. Replace
-the sample endpoint and credentials before connecting.
+Review the [provider build requirements](../tls.md#build-requirements).
+Replace the sample endpoint and credentials before connecting.
 
 ```rust
 use open_net::network::{NetworkConfig, ProxyBasicAuth, ProxyConfig, TlsConfig};
@@ -98,11 +84,10 @@ async fn main() -> open_net::Result<()> {
 }
 ```
 
-Each TLS configuration defaults to the built-in WebPKI roots. For a private
-proxy CA, supply the CA only to `proxy_tls`. The target retains its own trust
-configuration. This helper replaces the proxy roots while retaining the target's
-default roots. The complete example reads your CA bundle from `proxy-ca.pem`
-without connecting:
+Each TLS configuration uses the built-in trust roots by default. For a private
+proxy CA, supply the CA only to `proxy_tls`. The following program reads
+`proxy-ca.pem` and replaces the proxy roots while keeping the target's default
+roots. It validates the configuration without connecting.
 
 ```rust
 use open_net::network::{NetworkConfig, ProxyConfig, RootCertificateMode, TlsConfig};
@@ -140,14 +125,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Configure proxy mTLS using `proxy_tls.with_client_identity(...)` and target mTLS
 using `target_tls.with_client_identity(...)`. Neither identity is inherited by
-the other session. A per-client `NetworkConfig` still replaces the complete
-engine policy, including both TLS roles; clone an existing policy to change
-only routing.
+the other session. A per-client `NetworkConfig` replaces the complete engine
+policy, including both TLS roles. Clone the engine policy to change only routing.
 
-## Explicit exception: Basic over a plaintext HTTP proxy
+## Basic authentication over a plaintext HTTP proxy
 
-For a deployment that deliberately retains plaintext proxy authentication,
-replace the old call with the explicit policy constructor:
+Use `ProxyAuthTransportPolicy::AllowPlaintext` only when the application
+explicitly permits sending Basic credentials over an unencrypted connection.
 
 ```rust
 use open_net::network::{ProxyAuthTransportPolicy, ProxyBasicAuth, ProxyConfig};
@@ -175,7 +159,7 @@ proxy with `auth: None`.
 
 ## TLS boundaries and connection lifecycle
 
-For an HTTPS proxy and WSS target, connection setup is:
+For an HTTPS proxy and WSS target, the client performs these steps.
 
 1. Validate configuration, resolve the proxy and connect TCP.
 2. Verify the proxy TLS certificate using the proxy URL's host and proxy roots.
@@ -186,9 +170,9 @@ For an HTTPS proxy and WSS target, connection setup is:
 | Proxy / target | Client to proxy | Application data after the proxy |
 | --- | --- | --- |
 | HTTP / WS | Plaintext CONNECT and traffic | Plaintext |
-| HTTP / WSS | Plaintext CONNECT; target TLS runs inside tunnel | Target TLS |
+| HTTP / WSS | Plaintext CONNECT with target TLS inside the tunnel | Target TLS |
 | HTTPS / WS | Proxy TLS protects CONNECT and traffic | Plaintext |
-| HTTPS / WSS | Proxy TLS protects CONNECT; target TLS runs inside tunnel | Target TLS |
+| HTTPS / WSS | Encrypted CONNECT with target TLS inside the tunnel | Target TLS |
 
 The proxy knows the CONNECT destination in every proxied mode. Proxy TLS does
 not authenticate the target. Target TLS does not authenticate the proxy.
@@ -196,9 +180,9 @@ Each TLS role independently uses its explicit provider or the host's global
 provider. A provider configured only in `NetworkConfig::with_tls` is not
 implicitly reused for proxy TLS.
 
-HTTPS proxies use HTTP/1.1 CONNECT; HTTP/2 CONNECT and SOCKS are not provided.
+HTTPS proxies use HTTP/1.1 CONNECT. The SDK does not support HTTP/2 CONNECT or SOCKS.
 All setup phases, including both TLS handshakes and flushing CONNECT, share
-the existing connection deadline. Cancellation releases the connection and its
+one connection deadline. Cancellation releases the connection and its
 TLS layers. There is no automatic downgrade to an HTTP proxy or fallback to a
 direct route.
 
@@ -211,15 +195,14 @@ direct route.
 | CONNECT rejection or malformed CONNECT response | `ErrorStage::Proxy` |
 | Target TLS certificate or TLS protocol failure | `ErrorStage::Tls` |
 
-A CONNECT rejection continues to expose its HTTP status through
+A CONNECT rejection exposes its HTTP status through
 `NetError::http_status()`. For example, a 407 is `HandshakeRejected` at `Proxy`.
 Proxy TLS error provenance is retained when an alert is observed during a later
 CONNECT, target handshake, or established connection read/write operation.
 Certificate and TLS protocol failures do not trigger automatic retries or
-reconnection, including failures observed after connection setup; ordinary
-transport interruption and timeout classification retain the existing retry policy.
+reconnection, even after connection setup. The configured retry policy applies
+to ordinary transport interruptions and timeouts.
 
-Match `ErrorStage` with a fallback arm: it is a non-exhaustive public enum.
-Configuration `Debug` output does not expose credentials or client private
-keys. Continue to use structured error kind, stage and status rather than
-parsing formatted messages.
+Include a fallback arm when matching the non-exhaustive `ErrorStage` enum.
+Configuration `Debug` output redacts credentials and client private keys.
+Use the structured error kind, stage and status when handling failures.

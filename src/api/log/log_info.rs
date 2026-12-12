@@ -13,7 +13,7 @@ pub struct LogInfo {
     /// Operation label, kept exactly as supplied (for example, `start_session`).
     /// No origin, SDK prefix or severity suffix is added.
     pub tag: String,
-    /// Log payload, often JSON formatted by the exported log macros.
+    /// Log payload. Structured SDK records encode their fields as JSON.
     pub content: String,
     /// Creation timestamp in Unix milliseconds.
     pub create_time: i64,

@@ -17,12 +17,9 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 Public Cookie types, `Url`, `Method`, `HeaderMap` and `HeaderValue` are re-exported by `open_net::api::http`. `Arc` is `std::sync::Arc`.
 
@@ -174,7 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Required features
 
-`http-client-cookies`; the example also declares `serde_json`.
+`http-client-cookies`. The example uses the JSON dependency listed above.
 
 ### Function signature
 
@@ -202,7 +199,9 @@ None.
 
 ### Return values
 
-`Ok(CookieJarSnapshot)` on export; `Ok(CookieJar)` with fresh independent state on restore; `Err(NetError)` for jar/resource or validation failure. Serialization/deserialization return their serializer's error type, such as `serde_json::Error`.
+Export returns `Ok(CookieJarSnapshot)`. Restore returns `Ok(CookieJar)` with
+fresh independent state. Jar, resource or validation failures return
+`Err(NetError)`. Encoding and decoding use the chosen format's error type.
 
 ### Errors and behavior
 

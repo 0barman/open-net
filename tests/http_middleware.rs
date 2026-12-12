@@ -30,11 +30,13 @@ fn check(condition: bool, message: &str) -> TestResult {
 
 fn observed_policy() -> AnyErrorResult<(HttpRetryPolicy, std::sync::mpsc::Receiver<RetryEvent>)> {
     let (sent, received) = std::sync::mpsc::channel();
-    let policy = HttpRetryPolicy::builder().observer(move |event: &RetryEvent| {
-        if sent.send(event.clone()).is_err() {
-            open_net::log_e!(open_net::LogType::Common; "test.middleware", "error", "observer_receiver_closed");
-        }
-    }).build()?;
+    let policy = HttpRetryPolicy::builder()
+        .observer(move |event: &RetryEvent| {
+            if sent.send(event.clone()).is_err() {
+                eprintln!("observer receiver closed");
+            }
+        })
+        .build()?;
     Ok((policy, received))
 }
 
@@ -512,7 +514,7 @@ async fn middleware_replacement_selects_one_schedule_and_observer_for_each_respo
             .retry_on(open_net::api::http::RetryOn::standard())
             .observer(move |event: &RetryEvent| {
                 if sent.send(event.clone()).is_err() {
-                    open_net::log_e!(open_net::LogType::Common; "test.middleware", "error", "replacement_observer_receiver_closed");
+                    eprintln!("replacement observer receiver closed");
                 }
             })
             .build()?;
@@ -659,11 +661,14 @@ async fn automatic_post_safety_reports_the_same_stop_for_buffered_and_streaming(
         let (sent, events) = std::sync::mpsc::channel();
         let policy = HttpRetryPolicy::builder()
             .schedule(RetrySchedule::builder().max_attempts(3).build()?)
-            .retry_on(open_net::api::http::RetryOn::none().with_statuses([StatusCode::SERVICE_UNAVAILABLE]))
+            .retry_on(
+                open_net::api::http::RetryOn::none()
+                    .with_statuses([StatusCode::SERVICE_UNAVAILABLE]),
+            )
             .safety(open_net::api::http::RequestSafety::Automatic)
             .observer(move |event: &RetryEvent| {
                 if sent.send(event.clone()).is_err() {
-                    open_net::log_e!(open_net::LogType::Common; "test.middleware", "error", "safety_observer_receiver_closed");
+                    eprintln!("safety observer receiver closed");
                 }
             })
             .build()?;

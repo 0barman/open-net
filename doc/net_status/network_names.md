@@ -1,46 +1,34 @@
-# Network-name observation migration
+# Observing Windows network names
 
 [Back to the NetStatusClient guide](README.md)
 
-The published 0.3.2 release can collect Windows network names through connectivity
-monitoring and `refresh` / `refresh_blocking`. It has no separate name-observer
-API.
+Use [`NetStatusClient::observe_network_names()`](README.md#netstatusclientobserve_network_names)
+to read a Windows Wi-Fi SSID or a Network List Manager (NLM) name. Keep the
+returned `NetworkNameObserver` while your application needs these names.
+Name collection is independent of connectivity monitoring.
 
-In 0.3.3, connectivity monitoring no longer collects network names. Windows Wi-Fi SSIDs
-and Network List Manager names are available only through an explicit, separately
-owned `NetworkNameObserver`. Creating an engine or network-status client, starting
-connectivity monitoring, subscribing to ordinary state/events, observing HTTP
-network status, and using WebSocket network gating do not opt into name collection.
+## Choosing an observation
 
-This changes behavior while retaining the existing public fields and method
-signatures. A caller that previously displayed `snapshot.network_name` must
-explicitly create a name observer; changing the refresh method alone does not
-restore the old behavior.
-
-## Existing API migration
-
-| Existing API or field | Current contract | Migration |
+| What you need | API | Result |
 | --- | --- | --- |
-| `NetworkSnapshot.network_name` | Compatibility field, always `None` in SDK-produced values on every platform. | Read a separate `NetworkNameSnapshot` if names are needed. |
-| `refresh(timeout)` | Deprecated alias for `refresh_reachability(timeout)`. No name query. | Call `refresh_reachability(timeout)`. |
-| `refresh_blocking(timeout)` | Deprecated alias for `refresh_reachability_blocking(timeout)`. No name query. | Call `refresh_reachability_blocking(timeout)`. |
-| `NetworkRefreshResult.network_name_source` | Always `NetworkNameSource::NotCollected`. | Do not interpret this as a failed name query or a missing Wi-Fi connection. |
-| `NetworkRefreshResult.network_name_diagnostics` | Always empty. | Read `NetworkNameSnapshot::error()` / `diagnostics()` on an explicit observer. |
-| `NetworkNameSource::CachedObservation` | Retained for source compatibility; no longer emitted by refresh. | Handle `NotCollected`; keep a wildcard because the enum is non-exhaustive. |
-| Ordinary snapshot/event/HTTP subscriptions and `NetworkStatusContext` | Carry connectivity facts only, even if another observer has opted into names. | Subscribe to the returned name observer itself. |
+| Cached connectivity | `snapshot()`, ordinary state or event subscriptions, or `NetworkStatusContext` | `NetworkSnapshot.network_name` is always `None` on every platform. |
+| Fresh Windows reachability | `refresh_reachability(timeout)` or `refresh_reachability_blocking(timeout)` | Requires a `Running` view and a positive timeout. The result has `network_name_source = NotCollected` and empty `network_name_diagnostics`. |
+| Windows network name | `observe_network_names(options)` | The observer provides a separate `NetworkNameSnapshot`, including query status, source and diagnostics. It works even when connectivity monitoring is stopped. |
 
-`NotCollected` is appended after the existing `NetworkNameSource` variants. Their
-numeric cast values remain `CachedObservation = 0`, `WifiSsid = 1`,
-`NetworkListManager = 2`, and `None = 3`; the new variant is `4`.
+Creating a client, starting the monitor, observing HTTP network status and
+using WebSocket network gating never request names. Connectivity refreshes
+do not return `NetworkNameSource::CachedObservation`. A source of
+`NotCollected` means no name query was requested. It says nothing about
+whether Wi-Fi is connected or a name query would succeed.
 
-Reachability refresh still requires the calling view to be `Running` and a
-positive timeout. Name observation has a different lifecycle and does not require
-the connectivity monitor to be running.
+Match `NetworkNameSource` by variant and include a wildcard for this
+non-exhaustive enum. Its numeric values are `CachedObservation = 0`,
+`WifiSsid = 1`, `NetworkListManager = 2`, `None = 3` and `NotCollected = 4`.
 
 ## Explicit observer API
 
-The following types are available from `open_net::net_status` and the crate root
-with the `net-status` feature:
+Enable `net-status`. You can import the observer types from
+`open_net::net_status` or the crate root.
 
 ```text
 NetStatusClient::observe_network_names(
@@ -49,23 +37,23 @@ NetStatusClient::observe_network_names(
 ) -> Result<NetworkNameObserver>
 
 NetworkNameObserver::snapshot(&self) -> Result<NetworkNameSnapshot>
-NetworkNameObserver::recv(&mut self) -> Result<Option<NetworkNameSnapshot>>
+NetworkNameObserver::recv(&mut self) -> impl Future<Output = Result<Option<NetworkNameSnapshot>>>
 NetworkNameObserver::close(&mut self) -> impl Future<Output = Result<()>>
 ```
 
-The constructor is synchronous: it validates and registers observation without
-blocking for a native query. It supports Windows only. Invalid options produce
-`InvalidInput` before lifecycle/platform checks; an already closed client or
-engine produces `Closed`; otherwise an unsupported platform produces
-`Unsupported`. Each engine admits at most 32 active name observers; exceeding
-this limit returns `SubscriptionLimitReached`. It does not call `start()` or
-change the ordinary monitor state.
+The constructor validates options and registers the observer synchronously.
+It returns without waiting for the first native query. Invalid options produce
+`InvalidInput` before lifecycle or platform checks. A closed client or engine
+returns `Closed`. Other platforms return `Unsupported` for valid requests on
+an open client. Each engine admits up to 32 active name observers. Further
+requests return `SubscriptionLimitReached`. Registration leaves the ordinary
+monitor state unchanged.
 
 Creation racing with client or engine shutdown can fail with `Closed` or return an observer
 that is already closed; it never restores revoked collection. A pending `recv()`
 does not retain a private copy of the previously delivered name after cleanup.
 
-`NetworkNameOptions` has private fields and consuming setters:
+Use the following consuming setters to configure `NetworkNameOptions`.
 
 | Method | Default and accepted values |
 | --- | --- |
@@ -78,16 +66,16 @@ due. The query timeout starts when the serial worker begins that observer's nati
 query; it does not include time waiting for another observer's query. There is no
 hard upper bound on that queue wait.
 
-Retain the returned observer while names are needed. It is not `Clone`: the owner
-controls one observation lifetime. Its latest-state feed can coalesce intermediate
-updates; it is not a complete history of physical network changes. `recv()`
+Keep the observer while you need names. A single owner controls its lifetime,
+so it does not implement `Clone`. Its feed reports the latest state and can
+coalesce intermediate updates. `recv().await`
 delivers an initial `Pending` state, subsequent current observations, and a cleared
 `Closed` state once before returning `None`. If the observer closes before the
 first receive, `recv()` skips `Pending` and delivers only `Closed`. A direct
 `snapshot()` read returns the latest state and may already be `Ready` when
 construction returns.
 
-`NetworkNameSnapshot` has private fields and read-only accessors:
+Read the following values through `NetworkNameSnapshot` accessors.
 
 | Accessor | Meaning |
 | --- | --- |
@@ -105,17 +93,15 @@ connectivity. Inspect the separate reachability API for that purpose.
 
 On Windows, name collection prefers an active Wi-Fi SSID, with a freshly queried
 connected NLM name as fallback. These have different meanings and are not stable
-network identifiers. The Windows subprocess path is resolved from
-`GetSystemDirectoryW`; it is not searched through the application directory or
-`PATH`. This path hardening does not establish that all Windows configurations
-have been dynamically tested.
+network identifiers. Windows locates the system utility through
+`GetSystemDirectoryW` without searching the application directory or `PATH`.
 
 ## Ownership, closing and retention
 
 | Operation | Connectivity monitor | Name observer |
 | --- | --- | --- |
 | Create ordinary client / read snapshot | Does not start monitoring. | Does not collect names. |
-| `start()` / ordinary subscriptions | Uses the existing connectivity contract. | Does not collect names. |
+| `start()` / ordinary subscriptions | `start()` activates the view. Subscriptions observe it. | Does not collect names. |
 | `observe_network_names(options)` | No start or state change. | Explicitly starts its independent observation lifetime. |
 | `client.stop()` | Stops that connectivity view. | Continues until its owner is closed or dropped. |
 | `observer.close().await` | No effect. | Revokes collection, clears SDK-held current/pending name data, rejects late results, and waits for retirement. |
@@ -146,7 +132,7 @@ This example opts into name observation without starting connectivity monitoring
 It reports state and whether a name exists, and does not print the name itself.
 Applications should use `name()` only for their explicitly requested feature.
 
-Create a consumer project and use the following dependency settings:
+Run these commands in your application directory.
 
 ```sh
 cargo add open-net --no-default-features --features net-status
@@ -189,17 +175,13 @@ async fn main() -> Result<()> {
 }
 ```
 
-Use the minimal dependency configuration in the [integration guide](README.md).
-The runnable [network-name example](../../examples/network_names.rs) requires an
-explicit command-line switch before collecting. Run it from the matching library
-source directory containing its `Cargo.toml`; this is a source example, not an
-example installed in a downstream application:
+The [network-name example](../../examples/network_names.rs) requires an
+explicit command-line switch to collect names. From the open-net crate
+directory, run the following command.
 
 ```bash
 cargo run --manifest-path Cargo.toml --no-default-features --features net-status --example network_names -- --observe-network-names
 ```
 
-The ordinary [refresh example](../../examples/network_refresh.rs) and network-status
-demo omit network names from default output and newly written archives. Existing
-application archives or previously returned values are outside this migration's
-automatic cleanup.
+The [reachability example](../../examples/network_refresh.rs) queries only
+connectivity and never includes network names in its output.

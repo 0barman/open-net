@@ -19,6 +19,9 @@ pub use crate::api::network_config::{
     ProxyConfig, RootCertificateMode, TlsConfig,
 };
 
+#[cfg(all(feature = "tcp-client-tls", not(feature = "ws-client")))]
+pub use crate::api::tls_config::{ClientIdentity, RootCertificateMode, TlsConfig};
+
 /// Select a LAN IPv4 using the original compatibility heuristic.
 ///
 /// Preserves its subnet/name filters and 192.168 > 10 > 172.16/12 ordering;

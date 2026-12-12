@@ -23,12 +23,9 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 The examples below do not send HTTP requests and need no server. `cargo run`
 executes them; network observation examples use the host platform's monitor.
@@ -271,7 +268,7 @@ explicit start/stop and independent named views.
 | `reachability` | `Option<NetworkStatus>` | Current host-level observation; None means no current observation. |
 | `ip_stack` | `Option<IpStack>` | Local protocol availability; None means unknown. |
 | `observed_at` | `Option<SystemTime>` | Observation timestamp when available. |
-| `network_name` | `Option<String>` | Compatibility field, always `None` in snapshots produced by open-net on every platform. Windows names require a separate explicit observer; see the [migration guide](../net_status/network_name_migration.md). |
+| `network_name` | `Option<String>` | Always `None` in open-net snapshots on every platform. Use the separate [network name observer](../net_status/network_names.md) on supported platforms. |
 
 `MonitorState` is non-exhaustive: Stopped, Starting, Running, Failed(NetError),
 Closed. Match it with a fallback arm. A monitor failure in `Ok(snapshot)` is

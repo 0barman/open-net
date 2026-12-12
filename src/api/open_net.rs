@@ -494,3 +494,52 @@ impl OpenNet {
         self.inner.destroy_http_client(name).await
     }
 }
+
+#[cfg(feature = "tcp-client")]
+impl OpenNet {
+    /// Registers a named TCP client without opening a socket.
+    pub async fn create_tcp_client(&self, name: &str) -> crate::Result<crate::tcp::TcpClient> {
+        self.create_tcp_client_with_config(name, Default::default())
+            .await
+    }
+
+    /// Registers a TCP client with immutable socket and dial settings.
+    pub async fn create_tcp_client_with_config(
+        &self,
+        name: &str,
+        config: crate::tcp::TcpClientConfig,
+    ) -> crate::Result<crate::tcp::TcpClient> {
+        crate::log_t!(LogType::TCP; "tcp.client.create");
+        self.inner.create_tcp_client(name, config)
+            .inspect(|_| {
+                crate::log_s!(LogType::TCP; "tcp.client.create", "state", "registered");
+            })
+            .inspect_err(|error| {
+                crate::log_e!(LogType::TCP; "tcp.client.create", "error_kind|error_stage",
+                    format!("{:?}", error.kind()), error.context().stage.map(|stage| format!("{stage:?}")));
+            })
+    }
+
+    /// Returns a handle to an existing named TCP client.
+    pub fn get_tcp_client(&self, name: &str) -> crate::Result<crate::tcp::TcpClient> {
+        crate::log_t!(LogType::TCP; "tcp.client.get");
+        self.inner.get_tcp_client(name).inspect_err(|error| {
+            crate::log_e!(LogType::TCP; "tcp.client.get", "error_kind|error_stage",
+                format!("{:?}", error.kind()), error.context().stage.map(|stage| format!("{stage:?}")));
+        })
+    }
+
+    /// Closes all this client's connections and waits for its SDK work to exit.
+    /// Cancelling the wait does not cancel destruction or release the name early.
+    /// Once destruction completes, the name can be registered again. Existing
+    /// handles remain closed and cannot operate on the replacement.
+    /// From an SDK callback or worker, destruction starts and the wait returns
+    /// `InvalidInput` to prevent a callback from waiting for its own retirement.
+    pub async fn destroy_tcp_client(&self, name: &str) -> crate::Result<()> {
+        crate::log_t!(LogType::TCP; "tcp.client.destroy");
+        self.inner.destroy_tcp_client(name).await.inspect_err(|error| {
+            crate::log_e!(LogType::TCP; "tcp.client.destroy", "error_kind|error_stage",
+                format!("{:?}", error.kind()), error.context().stage.map(|stage| format!("{stage:?}")));
+        })
+    }
+}

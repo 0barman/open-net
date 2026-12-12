@@ -4,14 +4,14 @@ use crate::module::transport::failure::ConnectStage;
 #[cfg(test)]
 use crate::module::transport::failure::ConnectionFailure;
 use crate::module::transport::{
-    classify_tls_io_with_diagnostics, classify_upgrade_error_with_diagnostics, connect_tcp,
+    classify_tls_io_with_diagnostics, classify_upgrade_error_with_diagnostics, tcp_failure,
     ensure_deadline, failure, proxy, timeout, NativeWebSocketStream, TransportFailure,
 };
 use crate::{NetError, NetworkConfig, NetworkStatusPolicy, ProxyConfig};
 use rustls::pki_types::ServerName;
 use std::sync::Arc;
 use tokio::time::{timeout_at, Instant};
-use tokio_rustls::TlsConnector;
+use crate::module::tcp_transport::{connect_tcp, connect_tls, TcpTarget};
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::MaybeTlsStream;
@@ -121,12 +121,12 @@ impl CompiledNetworkConfig {
             Some(proxy) => (proxy.host.as_str(), proxy.port),
             None => (host.as_str(), port),
         };
-        let socket = connect_tcp(connect_host, connect_port, deadline,
+        let socket = connect_tcp(TcpTarget::Host(connect_host, connect_port), deadline,
             #[cfg(feature = "quality-doctor")]
             quality,
         )
             .await
-            .map_err(fail)?;
+            .map_err(|error| fail(tcp_failure(error)))?;
         if tcp_nodelay {
             socket
                 .set_nodelay(true)
@@ -139,10 +139,7 @@ impl CompiledNetworkConfig {
                 ensure_deadline(deadline, ConnectStage::ProxyTls).map_err(fail)?;
                 #[cfg(feature = "quality-doctor")]
                 let _phase = quality.map(|probe| probe.phase(crate::api::quality::PhaseKind::ProxyTls));
-                let stream = timeout_at(
-                    deadline,
-                    TlsConnector::from(Arc::clone(tls)).connect(server_name.clone(), socket),
-                )
+                let stream = connect_tls(socket, Arc::clone(tls), server_name.clone(), deadline)
                 .await
                 .map_err(|_| fail(timeout(ConnectStage::ProxyTls)))?
                 .map_err(|error| {
@@ -186,10 +183,7 @@ impl CompiledNetworkConfig {
                     false,
                 ))
             })?;
-            let tls = timeout_at(
-                deadline,
-                TlsConnector::from(Arc::clone(&self.target_tls)).connect(name, socket),
-            )
+            let tls = connect_tls(socket, Arc::clone(&self.target_tls), name, deadline)
             .await
             .map_err(|_| fail(timeout(ConnectStage::Tls)))?
             .map_err(|error| classify_tls_io_with_diagnostics(error, ConnectStage::Tls, options))?;

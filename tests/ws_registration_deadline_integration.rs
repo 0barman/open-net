@@ -93,7 +93,8 @@ impl Peer {
                     frame = socket.next() => match frame {
                         Some(Ok(Message::Text(text))) => frame_tx.send(text.to_string())?,
                         Some(Ok(Message::Ping(_))) => socket.flush().await?,
-                        Some(Ok(Message::Close(_))) | None => return Ok(()),
+                        Some(Ok(Message::Close(_))) => { socket.flush().await?; return Ok(()); },
+                        None => return Ok(()),
                         Some(Ok(_)) => {},
                         Some(Err(failure)) => return Err(failure.into()),
                     }

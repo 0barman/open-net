@@ -117,7 +117,7 @@ async fn state_read_failure_closes_current_admission_before_waiting_for_shutdown
         check!(!runtime.lifecycle.completion_token().is_cancelled())?;
         check_eq!(
             inner
-                .start_session(ConnectOptions::new("ws://127.0.0.1:9"), None)
+                .start_session(ConnectOptions::new("ws://127.0.0.1:9"), None, &[])
                 .await
                 .err()
                 .map(|error| error.kind()),

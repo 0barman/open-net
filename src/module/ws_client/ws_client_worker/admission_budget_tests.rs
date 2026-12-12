@@ -14,7 +14,7 @@ async fn initial_connection_deadline_does_not_restart_when_worker_accepts_comman
     };
     options.connect_timeout = Some(Duration::from_secs(1));
     let started_at = Instant::now();
-    let mut connecting = Box::pin(inner.start_session(options, None));
+    let mut connecting = Box::pin(inner.start_session(options, None, &[]));
     check!(matches!(futures::poll!(connecting.as_mut()), Poll::Pending))?;
     let command = worker.command_rx.try_recv()?;
     let deadline = match &command {
@@ -75,7 +75,7 @@ async fn paused_network_requires_a_locatable_finite_budget() -> TestResult {
             options
         };
         options.connect_timeout = connect_timeout;
-        let mut connecting = Box::pin(inner.start_session(options, None));
+        let mut connecting = Box::pin(inner.start_session(options, None, &[]));
         check!(matches!(futures::poll!(connecting.as_mut()), Poll::Pending))?;
         let command = worker.command_rx.try_recv()?;
         worker.handle_command(command, &mut None).await;

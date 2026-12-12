@@ -1,28 +1,16 @@
 # open-net
 
-This README and the linked integration guides cover **open-net 0.3.3**.
-See [installation and version compatibility](doc/README.md) for setup and
-the API and privacy changes from 0.3.2.
+See the [developer guide](doc/README.md) for installation, feature selection
+and complete examples.
 
 ## Overview
 
 open-net is an asynchronous networking library for Rust applications. It provides
 `NetStatusClient` for observing network state, `HttpClient` for HTTP requests and
-responses, and `WebSocketClient` for persistent WebSocket connections. `OpenNet`
+responses, `WebSocketClient` for persistent WebSocket connections, and
+`TcpClient` for raw connections and framed sessions. `OpenNet`
 manages named clients and shared engine resources. HTTP clients can also be
 constructed independently with `HttpClient::new`.
-
-Reuse open-net's HTTP and WebSocket clients, network status subscriptions,
-configurable retry policies, WebSocket reconnection and heartbeats, and client
-lifecycle management across applications. These shared capabilities let you
-focus on business logic while avoiding repeated implementation and debugging of
-common networking infrastructure.
-
-For AI-assisted development, this reuse is designed to save development time and
-AI coding tokens by reducing the amount of networking code that needs to be
-generated, reviewed, and debugged for each project. Enable the Cargo features
-your application needs and configure retry and connection policies for its
-requirements; see the feature table and integration guides below.
 
 ## Supported Platforms
 
@@ -32,13 +20,21 @@ requirements; see the feature table and integration guides below.
 | Windows | Native desktop applications |
 | Ubuntu | Linux kernel 5.0 or later |
 
+We tested the packaged crate on an x86_64 virtual machine running Ubuntu kernel
+`5.0.0-13-generic` and a minimal userspace. The TCP checks covered
+bidirectional data transfer, half-close, and cancellation of a pending read.
+The network status test verified IPv4 and IPv6 route changes and recovery in
+an isolated network namespace.
+
 ## Cargo Features
 
 | Capability | Minimum feature | Automatically enables / additional requirements |
 | --- | --- | --- |
+| Raw and application-framed TCP clients | `tcp-client` | Direct connections, independently cancellable dials, managed sessions and application heartbeats |
+| TCP over TLS | `tcp-client-tls` | Enables `tcp-client`. Supply a TLS provider to authenticate the server |
 | Engine, basic configuration, logging, errors, shared subscription types | None | Available with `default-features = false` |
 | Shared retry schedules, built-in backoff, jitter and reports | None | Import from `open_net::api::retry`; transport policies remain protocol-specific |
-| Passive HTTP/WS phase diagnostics | `quality-doctor` | Default Off; explicit accessor activates bounded storage lazily; does not enable transports. See [QualityDoctor](doc/quality_doctor.md). |
+| Passive HTTP/WS/TCP phase diagnostics | `quality-doctor` | Default Off; explicit accessor activates bounded storage lazily; does not enable transports. See [QualityDoctor](doc/quality_doctor.md). |
 | Network monitoring, snapshots, IPv4/IPv6 capability, state subscriptions and ordered events | `net-status` | Create a named `NetStatusClient` through `OpenNet` |
 | Recoverable event callbacks | `net-status` | Stable subscription identity; queue overflow reconciles to a new atomic baseline |
 | On-demand network observation | `net-status` | Windows; async and blocking reachability refresh, with cached IP-stack capability; no network-name collection |
@@ -66,51 +62,72 @@ HTTP-only dependency, use `default-features = false, features = ["http-client"]`
 For network monitoring alone, use
 `default-features = false, features = ["net-status"]`.
 
-`ws-client` and `http-client` use rustls without bundling or selecting a
-cryptographic provider. Supply a compatible rustls 0.23 `CryptoProvider`
-explicitly or install one in the host application before client creation.
-A missing provider returns `InvalidConfig` for `tls.provider`
-when the client is built, including clients intended for plain HTTP or WS.
-With `ws-client` enabled, `OpenNet` also compiles its default WebSocket connector
-during engine construction, so supply the engine's provider before that step.
-See [TLS providers](doc/tls.md) for complete examples and provider-specific build
-requirements. open-net does not enable AWS-LC or ring, or depend on OpenSSL in
-production. There are no built-in provider features.
+Applications choose a [TLS provider](doc/tls.md) explicitly or install a
+process-wide default. With `ws-client` enabled, supply the provider before
+engine construction. HTTP clients also prepare a TLS connector when created.
+A missing provider returns `InvalidConfig` for `tls.provider`, including for
+clients intended for plain HTTP or WS. See [TCP over TLS](doc/tcp/tls.md)
+for when a TCP client validates its configuration.
 
-Cargo features are additive: another dependency can enable a feature even when
-one declaration disables defaults, including rustls's AWS-LC or ring features.
-This library has no features named `http`,
-`json`, `sse`, `retry`, or `tls`.
+Cargo features are additive. Another dependency can enable a feature even when
+one declaration disables defaults. This library has no features named `http`,
+`json`, `sse`, `retry` or `tls`.
+
+## TCP clients
+
+To use TCP on its own, add this dependency to your application.
+
+```toml
+open-net = { version = "0.5", default-features = false, features = ["tcp-client"] }
+```
+
+See the [TCP guide](doc/tcp.md) for send receipts, receive limits, typed addresses and TLS provider setup.
+
+A managed session takes ownership of complete wire frames as `Vec<u8>`. Supply a
+function over `&[u8]` that returns the first frame's total length, including
+its header and trailer. The SDK buffers partial frames and preserves trailing
+bytes for the next frame. Consumer crates can use these APIs from an existing
+async application without adding a codec crate. For a continuous byte stream,
+the raw connection implements `AsyncRead` and `AsyncWrite`.
+
+The examples assume an application-protocol echo peer. Run them with
+`cargo run --no-default-features --features tcp-client --example tcp_frames -- HOST:PORT`
+or select [raw I/O](examples/tcp_raw.rs) and [authenticated TLS](examples/tcp_tls.rs).
+See [custom binary framing](examples/tcp_frames.rs) for the complete wire format.
+For staggered dials where a candidate must also complete the application login,
+see [candidate selection](examples/tcp_candidates.rs). The
+[managed upload example](examples/tcp_managed_upload.rs) combines login,
+prioritized requests, application heartbeats and a chunked file transfer.
 
 ## Using this library from your application
 
 Start with Rust 1.89 or later and create a consumer with `cargo new my-app`.
-For an HTTP-only application, add the dependency from your application's directory:
+For an HTTP-only application, add the dependency from your application's directory.
 
 ```sh
-cargo add open-net@0.3.3 --no-default-features --features http-client
+cargo add open-net@0.5 --no-default-features --features http-client
 ```
 
-The guides below use `version = "0.3.3"`. When upgrading from 0.3.2, follow the
-retry and privacy migration instructions; the new APIs and behavior described
-here must not be assumed when using the older version.
-
-For Git integration, use a verified tag or commit from the official repository.
-The [installation guide](doc/README.md) explains how to choose the matching
-source version. Add each example's application
-dependencies, such as Tokio and a TLS provider; the library's development
-dependencies are not automatically available to your application.
+Each guide lists the application dependencies needed to compile its examples.
+Include them in your application's manifest.
 
 ## Integration Guides
 
-- [Installation, version compatibility and example privacy](doc/README.md)
+- [Installation, feature selection and privacy](doc/README.md)
 - [Engine and client lifecycle](doc/lifecycle.md)
 - [Logging, subscriptions and drop statistics](doc/log/README.md)
+- [TCP quick start](doc/tcp.md)
+  - [Named clients, endpoints and raw I/O](doc/tcp/README.md)
+  - [TLS connections](doc/tcp/tls.md)
+  - [Managed sessions, framing and login](doc/tcp/session.md)
+  - [Sending frames, receipts and chunks](doc/tcp/send.md)
+  - [Heartbeats](doc/tcp/heartbeat.md)
 - [NetStatusClient](doc/net_status/README.md)
+  - [Network names and privacy](doc/net_status/network_names.md)
 - [LAN IPv4 candidates and selection](doc/lan_ipv4.md)
-- [TLS providers, OpenSSL setup and custom cryptography](doc/tls.md)
+- [TLS providers and build requirements](doc/tls.md)
 - [Shared retry schedules and observations](doc/retry.md)
-- [HttpClient: installation and first request](doc/http/README.md)
+- [First request with HttpClient](doc/http/README.md)
   - [Requests and responses](doc/http/requests_and_responses.md)
   - [Callback requests](doc/http/callback_requests.md)
   - [Streaming and SSE](doc/http/streaming_and_sse.md)
@@ -126,11 +143,9 @@ dependencies are not automatically available to your application.
   - [Authentication](doc/http/authentication.md)
   - [Middleware](doc/http/middleware.md)
   - [HTTP/2](doc/http/http2.md)
-- [Network-name observation and privacy migration](doc/net_status/network_name_migration.md)
 - [WebSocketClient](doc/websocket/README.md)
   - [Message and request retries](doc/websocket/retry.md)
-- [WebSocket HTTPS proxies and authentication migration](doc/ws_proxy_migration.md)
-- [Third-Party Dependencies](doc/third_party/README.md)
+  - [HTTPS proxies and authentication](doc/websocket/proxy.md)
 
 ## Engine shutdown
 
@@ -138,7 +153,7 @@ Use `OpenNet::begin_shutdown()` to request permanent shutdown synchronously,
 including from SDK callbacks. Await `OpenNet::shutdown()` from an external
 control flow to confirm that the engine's owned workers, registered clients,
 monitoring and callbacks/providers have retired. Cancelling or timing out the
-wait leaves cleanup running. No caller Tokio runtime is required for this wait.
+wait leaves cleanup running. The application can poll this wait on its own executor.
 
 Standalone HTTP workers, other engines, process-wide log subscriptions and
 application-created tasks have separate owners. Drop initiates cleanup but does

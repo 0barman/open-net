@@ -2,23 +2,40 @@
 //! socket or change DNS, proxy, interface, connection-pool, or routing state.
 
 #![cfg(test)]
-#![cfg(any(feature = "http-client", feature = "ws-client"))]
+#![cfg(any(feature = "http-client", feature = "ws-client", feature = "tcp-client"))]
 
 use super::*;
+
+// Stop at the nonblocking saturation branch without inserting synthetic
+// events in the consumer batch. Separate tests also fill the real queue.
+struct Reject<'a>(&'a Collector);
+impl Drop for Reject<'_> {
+    fn drop(&mut self) {
+        self.0.inject_full.store(false, Ordering::Release);
+    }
+}
+fn reject(doctor: &QualityDoctor) -> Reject<'_> {
+    assert!(!doctor.inner.inject_full.swap(true, Ordering::AcqRel));
+    Reject(&doctor.inner)
+}
 
 fn protocol() -> QualityProtocol {
     if cfg!(feature = "http-client") {
         QualityProtocol::Http
-    } else {
+    } else if cfg!(feature = "ws-client") {
         QualityProtocol::WebSocket
+    } else {
+        QualityProtocol::Tcp
     }
 }
 
 fn operation() -> QualityOperationKind {
     if cfg!(feature = "http-client") {
         QualityOperationKind::HttpRequest
-    } else {
+    } else if cfg!(feature = "ws-client") {
         QualityOperationKind::WsRequest
+    } else {
+        QualityOperationKind::TcpMessage
     }
 }
 
@@ -171,7 +188,7 @@ fn basic_and_unsampled_operations_keep_main_phases_without_start_events() {
         report(&doctor, probe.reference());
         let guard = probe.phase(PhaseKind::ExecuteToHeaders);
         let omitted = probe.phase(PhaseKind::RequestGetters);
-        assert!(doctor.inner.ingress.lock().unwrap().is_empty());
+        assert!(doctor.inner.ingress.is_empty());
         let running = report(&doctor, probe.reference());
         assert_eq!(running.detail_state(), detail);
         assert!(running.phases().is_empty());
@@ -244,7 +261,7 @@ async fn lost_start_recovers_interval_from_end_but_preserves_missing_evidence() 
     let (_owner, doctor, probe) = fixture(QualityDoctorConfig::detailed());
     report(&doctor, probe.reference());
     tokio::time::advance(Duration::from_millis(3)).await;
-    let ingress = doctor.inner.ingress.lock().unwrap();
+    let ingress = reject(&doctor);
     let guard = probe.phase(PhaseKind::ExecuteToHeaders);
     drop(ingress);
     tokio::time::advance(Duration::from_millis(9)).await;
@@ -263,7 +280,7 @@ async fn lost_start_recovers_interval_from_end_but_preserves_missing_evidence() 
         Some(Duration::from_millis(9))
     );
     assert!(observed.possibly_incomplete());
-    assert_eq!(counters(&doctor).ingress_lock_contended_dropped(), 1);
+    assert_eq!(counters(&doctor).ingress_queue_full_dropped(), 1);
 }
 
 #[test]
@@ -271,7 +288,7 @@ fn lost_end_never_becomes_a_completed_interval_or_a_milestone() {
     let (_owner, doctor, probe) = fixture(QualityDoctorConfig::detailed());
     let guard = probe.phase(PhaseKind::ExecuteToHeaders);
     report(&doctor, probe.reference());
-    let ingress = doctor.inner.ingress.lock().unwrap();
+    let ingress = reject(&doctor);
     guard.finish();
     drop(ingress);
     probe.result(QualityOutcome::Cancelled);
@@ -288,24 +305,25 @@ fn lost_end_never_becomes_a_completed_interval_or_a_milestone() {
 }
 
 #[test]
-fn lost_result_does_not_invent_outcome_or_latency() {
+fn lost_result_restores_selection_without_claiming_complete_latency() {
     let (_owner, doctor, probe) = fixture(QualityDoctorConfig::detailed());
     report(&doctor, probe.reference());
-    let ingress = doctor.inner.ingress.lock().unwrap();
+    let ingress = reject(&doctor);
     probe.result(QualityOutcome::Success);
     drop(ingress);
     probe.finish();
     let observed = report(&doctor, probe.reference());
     assert_eq!(observed.state(), QualityObservationState::Completed);
-    assert_eq!(observed.outcome(), None);
-    assert_eq!(observed.result_duration(), None);
+    assert_eq!(observed.outcome(), Some(QualityOutcome::Success));
+    assert!(observed.result_duration().is_some());
+    assert_eq!(counters(&doctor).result_recovered(), 1);
     assert!(observed.possibly_incomplete());
     let snapshot = doctor.snapshot(QualityQuery::default()).unwrap();
     assert_eq!(snapshot.summary().latency_samples(), 0);
 }
 
 #[tokio::test(start_paused = true)]
-async fn lost_finish_remains_observationally_active_until_retention_expiry() {
+async fn lost_finish_recovers_before_expiry_and_preserves_unclosed_phases() {
     let (_owner, doctor, probe) = fixture(
         QualityDoctorConfig::detailed().with_limits(
             QualityLimits::default()
@@ -316,28 +334,24 @@ async fn lost_finish_remains_observationally_active_until_retention_expiry() {
     let guard = probe.phase(PhaseKind::ExecuteToHeaders);
     probe.result(QualityOutcome::Timeout);
     report(&doctor, probe.reference());
-    let ingress = doctor.inner.ingress.lock().unwrap();
+    let ingress = reject(&doctor);
     probe.finish();
     drop(ingress);
-    let uncertain = report(&doctor, probe.reference());
-    assert_eq!(uncertain.state(), QualityObservationState::InProgress);
-    assert_eq!(uncertain.active_phases().count(), 1);
-    assert!(uncertain.possibly_incomplete());
-    tokio::time::advance(Duration::from_secs(2)).await;
-    let expired = report(&doctor, probe.reference());
-    assert_eq!(expired.state(), QualityObservationState::Expired);
-    assert_eq!(expired.outcome(), Some(QualityOutcome::Timeout));
-    assert_eq!(expired.active_phases().count(), 0);
+    let restored = report(&doctor, probe.reference());
+    assert_eq!(restored.state(), QualityObservationState::Completed);
+    assert_eq!(restored.outcome(), Some(QualityOutcome::Timeout));
+    assert_eq!(restored.active_phases().count(), 0);
     assert_eq!(
-        expired.phase_activity()[0].state(),
-        QualityPhaseState::ReportExpired
+        restored.phase_activity()[0].state(),
+        QualityPhaseState::ReportCompleted
     );
-    assert_eq!(expired.phase_activity()[0].end_offset(), None);
-    assert_eq!(counters(&doctor).records_expired(), 1);
-    // A late local drop must not revise expired evidence or invent a duration.
-    let revision = expired.revision();
+    assert_eq!(restored.phase_activity()[0].end_offset(), None);
+    assert!(restored.possibly_incomplete());
+    assert_eq!(counters(&doctor).finish_recovered(), 1);
     drop(guard);
-    assert_eq!(report(&doctor, probe.reference()).revision(), revision);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(counters(&doctor).records_expired(), 0);
+    assert_eq!(counters(&doctor).records_evicted(), 1);
 }
 
 #[test]
@@ -394,10 +408,10 @@ fn doctor_and_phase_guard_do_not_retain_owner_or_claim_network_cancellation() {
 }
 
 #[test]
-fn held_ingress_lock_drops_observation_without_waiting() {
+fn held_reader_lock_does_not_block_or_drop_producer_events() {
     let (_owner, doctor, probe) = fixture(QualityDoctorConfig::detailed());
     report(&doctor, probe.reference());
-    let ingress = doctor.inner.ingress.lock().unwrap();
+    let ingress = doctor.inner.store.lock().unwrap();
     let producer = probe.clone();
     let (sent, received) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
@@ -409,11 +423,11 @@ fn held_ingress_lock_drops_observation_without_waiting() {
     thread.join().unwrap();
     assert!(
         returned_while_locked.is_ok(),
-        "diagnostic producer waited for ingress lock"
+        "diagnostic producer waited for reader lock"
     );
     let counts = counters(&doctor);
-    assert_eq!(counts.ingress_dropped(), 1);
-    assert_eq!(counts.ingress_lock_contended_dropped(), 1);
+    assert_eq!(counts.ingress_dropped(), 0);
+    assert_eq!(counts.ingress_lock_contended_dropped(), 0);
     assert_eq!(counts.ingress_queue_full_dropped(), 0);
 }
 
@@ -427,7 +441,7 @@ fn full_ingress_reports_reason_and_monotonic_high_watermark() {
     probe.mark(PhaseKind::ResponseHeaders);
     probe.mark(PhaseKind::FirstBodyChunk);
     probe.result(QualityOutcome::Success);
-    assert_eq!(doctor.inner.ingress.lock().unwrap().len(), 2);
+    assert_eq!(doctor.inner.ingress.len(), 2);
     let counts = counters(&doctor);
     assert_eq!(counts.ingress_dropped(), 1);
     assert_eq!(counts.ingress_queue_full_dropped(), 1);
@@ -481,7 +495,7 @@ async fn loss_summaries_preserve_phase_identity_and_exact_missing_event_kinds() 
     let (_owner, doctor, probe) = fixture(QualityDoctorConfig::detailed());
     report(&doctor, probe.reference());
     tokio::time::advance(Duration::from_millis(4)).await;
-    let ingress = doctor.inner.ingress.lock().unwrap();
+    let ingress = reject(&doctor);
     let guard = probe.phase(PhaseKind::ExecuteToHeaders);
     tokio::time::advance(Duration::from_millis(3)).await;
     guard.finish();
@@ -493,7 +507,7 @@ async fn loss_summaries_preserve_phase_identity_and_exact_missing_event_kinds() 
     assert_eq!(drops.len(), 4);
     for summary in drops {
         assert_eq!(summary.reference(), probe.reference());
-        assert_eq!(summary.reason(), QualityDropReason::LockContended);
+        assert_eq!(summary.reason(), QualityDropReason::QueueFull);
     }
     assert_eq!(drops[0].event_kind(), QualityEventKind::PhaseStarted);
     assert_eq!(drops[1].event_kind(), QualityEventKind::PhaseEnded);
@@ -526,9 +540,9 @@ fn loss_summary_pending_capacity_is_fixed_and_cannot_hide_aggregate_gap() {
         let mut subscription = doctor
             .subscribe(QualitySubscriptionOptions::default())
             .unwrap();
-        let ingress = doctor.inner.ingress.lock().unwrap();
-        for _ in 0..loss_count {
-            probe.result(QualityOutcome::Success);
+        let ingress = reject(&doctor);
+        for i in 0..loss_count {
+            probe.attempt(i as u64);
         }
         drop(ingress);
         let snapshot = doctor.snapshot(QualityQuery::default()).unwrap();
@@ -593,7 +607,7 @@ fn poisoned_loss_summary_storage_does_not_fail_the_collector_or_erase_loss() {
     });
     assert!(poisoned.is_err());
     probe.mark(PhaseKind::ResponseHeaders);
-    let ingress = doctor.inner.ingress.lock().unwrap();
+    let ingress = reject(&doctor);
     probe.mark(PhaseKind::FirstBodyChunk);
     drop(ingress);
     let snapshot = doctor.snapshot(QualityQuery::default()).unwrap();
@@ -608,18 +622,14 @@ fn poisoned_loss_summary_storage_does_not_fail_the_collector_or_erase_loss() {
 }
 
 #[test]
-fn poisoned_ingress_exposes_failure_rejections_and_closes_observation_honestly() {
+fn failed_collector_exposes_failure_rejections_and_closes_observation_honestly() {
     let (_owner, doctor, probe) = fixture(QualityDoctorConfig::detailed());
     let guard = probe.phase(PhaseKind::ExecuteToHeaders);
     assert_eq!(
         report(&doctor, probe.reference()).active_phases().count(),
         1
     );
-    let poisoned = std::panic::catch_unwind(|| {
-        let _ingress = doctor.inner.ingress.lock().unwrap();
-        panic!("intentional ingress storage poisoning");
-    });
-    assert!(poisoned.is_err());
+    doctor.inner.fail();
     probe.result(QualityOutcome::Success);
     let snapshot = doctor.snapshot(QualityQuery::default()).unwrap();
     assert_eq!(snapshot.state(), QualityDoctorState::Failed);
@@ -646,8 +656,8 @@ fn contended_loss_summary_lock_cannot_block_accepted_or_dropped_submissions() {
     let summaries = doctor.inner.drop_summaries.lock().unwrap();
     // Healthy ingress does not acquire the advisory summary lock.
     probe.mark(PhaseKind::ResponseHeaders);
-    let ingress = doctor.inner.ingress.lock().unwrap();
-    assert_eq!(ingress.len(), 1);
+    let ingress = reject(&doctor);
+    assert_eq!(doctor.inner.ingress.len(), 1);
     let producer = probe.clone();
     let (sent, received) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
@@ -683,7 +693,7 @@ async fn loss_summary_history_rolls_and_expires_without_erasing_counters() {
         ),
     );
     report(&doctor, probe.reference());
-    let ingress = doctor.inner.ingress.lock().unwrap();
+    let ingress = reject(&doctor);
     probe.mark(PhaseKind::ResponseHeaders);
     drop(ingress);
     let snapshot = doctor.snapshot(QualityQuery::default()).unwrap();
@@ -692,7 +702,7 @@ async fn loss_summary_history_rolls_and_expires_without_erasing_counters() {
         Some(PhaseKind::ResponseHeaders)
     );
     tokio::time::advance(Duration::from_millis(500)).await;
-    let ingress = doctor.inner.ingress.lock().unwrap();
+    let ingress = reject(&doctor);
     probe.mark(PhaseKind::FirstBodyChunk);
     drop(ingress);
     let snapshot = doctor.snapshot(QualityQuery::default()).unwrap();
@@ -778,7 +788,7 @@ fn ingress_loss_publishes_gap_and_marks_affected_active_reports() {
     report(&doctor, first.reference());
     // Drain initial report updates, so the next observed gap belongs to loss.
     while subscription.try_recv().is_ok() {}
-    let ingress = doctor.inner.ingress.lock().unwrap();
+    let ingress = reject(&doctor);
     first.mark(PhaseKind::ResponseHeaders);
     second.mark(PhaseKind::ResponseHeaders);
     drop(ingress);
@@ -800,8 +810,8 @@ fn unretained_loss_before_begin_still_marks_a_later_report_incomplete() {
     // Reproduce a reader that has drained ingress before this Begin is queued.
     // The aggregate gap is visible to this reader, but its bounded summary is
     // also lost, so retaining summaries alone cannot carry the evidence forward.
-    let mut ingress = doctor.inner.ingress.lock().unwrap();
-    let begin = ingress.pop_front().expect("queued Begin");
+    let ingress = reject(&doctor);
+    let begin = doctor.inner.ingress.pop().expect("queued Begin");
     assert!(matches!(&begin.kind, EventKind::Begin { .. }));
     let summaries = doctor.inner.drop_summaries.lock().unwrap();
     probe.attempt(9);
@@ -814,7 +824,7 @@ fn unretained_loss_before_begin_still_marks_a_later_report_incomplete() {
     assert_eq!(first_batch.counters().drop_summaries_lost(), 1);
     assert!(first_batch.recent_drops().is_empty());
 
-    doctor.inner.ingress.lock().unwrap().push_back(begin);
+    assert!(doctor.inner.ingress.push(begin).is_ok());
     probe.result(QualityOutcome::Success);
     probe.finish();
     let next_batch = doctor.snapshot(QualityQuery::default()).unwrap();
@@ -827,8 +837,7 @@ fn unretained_loss_before_begin_still_marks_a_later_report_incomplete() {
     assert!(observed.possibly_incomplete());
     assert_eq!(next_batch.summary().latency_samples(), 0);
 
-    // The conservative carry must end after the pending Begin batch, rather
-    // than marking unrelated reports incomplete forever after one lost event.
+    // The loss belongs to that Begin even when the advisory summary is gone.
     let fresh = owner.context().begin(protocol(), operation(), 8).unwrap();
     fresh.result(QualityOutcome::Success);
     fresh.finish();
@@ -847,8 +856,8 @@ fn retained_loss_before_begin_still_marks_a_later_report_incomplete() {
     let (_owner, doctor, probe) = fixture(QualityDoctorConfig::detailed());
     // Reproduce the reader interleaving without scheduling or sleeps: its
     // ingress batch does not yet contain Begin, but it observes a later loss.
-    let mut ingress = doctor.inner.ingress.lock().unwrap();
-    let begin = ingress.pop_front().expect("queued Begin");
+    let ingress = reject(&doctor);
+    let begin = doctor.inner.ingress.pop().expect("queued Begin");
     assert!(matches!(&begin.kind, EventKind::Begin { .. }));
     probe.attempt(9);
     drop(ingress);
@@ -865,7 +874,7 @@ fn retained_loss_before_begin_still_marks_a_later_report_incomplete() {
 
     // Begin and a successful finish arrive in the following batch. There is no
     // new aggregate gap, but the retained evidence still belongs to this report.
-    doctor.inner.ingress.lock().unwrap().push_back(begin);
+    assert!(doctor.inner.ingress.push(begin).is_ok());
     probe.result(QualityOutcome::Success);
     probe.finish();
     let next_batch = doctor.snapshot(QualityQuery::default()).unwrap();
@@ -973,13 +982,7 @@ fn accepted_next_batch_is_closed_after_the_first_close_notification() {
         // The producer accepted these events after a reader drained ingress,
         // but before owner closure/failure. Hold that next batch aside so the
         // reader deterministically completes its empty batch and closes first.
-        let delayed_batch = doctor
-            .inner
-            .ingress
-            .lock()
-            .unwrap()
-            .drain(..)
-            .collect::<Vec<_>>();
+        let delayed_batch = std::iter::from_fn(|| doctor.inner.ingress.pop()).collect::<Vec<_>>();
         assert_eq!(delayed_batch.len(), 2);
         if failed {
             doctor.inner.fail();
@@ -1004,7 +1007,9 @@ fn accepted_next_batch_is_closed_after_the_first_close_notification() {
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
         ));
 
-        doctor.inner.ingress.lock().unwrap().extend(delayed_batch);
+        for event in delayed_batch {
+            assert!(doctor.inner.ingress.push(event).is_ok());
+        }
         let next = doctor.snapshot(QualityQuery::default()).unwrap();
         assert_eq!(next.state(), expected_state);
         assert_eq!(next.reports().len(), 1);
@@ -1111,7 +1116,7 @@ fn concurrent_phase_reservations_and_finish_remain_unique_and_bounded() {
     assert_eq!(observed.active_phases().count(), 0);
     let mut activity_ids = std::collections::HashSet::new();
     let mut legacy_ids = std::collections::HashSet::new();
-    // Contention may deliberately lose observations. Every retained ID must
+    // Concurrent callbacks may exhaust phase capacity. Every retained ID must
     // nevertheless be unique in each view, within budget and self-consistent.
     for activity in observed.phase_activity() {
         assert!(activity_ids.insert(activity.instance_id()));
@@ -1145,3 +1150,9 @@ fn concurrent_phase_reservations_and_finish_remain_unique_and_bounded() {
     next.finish();
     assert_eq!(doctor.inner.active_probes.load(Ordering::Relaxed), 0);
 }
+
+pub(super) mod close_drain;
+mod compact;
+mod publication;
+mod reliability;
+mod subscription_recovery;

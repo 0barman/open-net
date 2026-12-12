@@ -267,11 +267,11 @@ fn install_reader_frame(
     }
     let cancel = CancellationToken::new();
     let write_cancel = cancel.clone();
-    let peer_close = Arc::new(PeerCloseObservation::new());
+    let handshake = Arc::new(CloseHandshake::default());
     let read_handle = tokio::spawn(run_read_loop(
         stream::iter([Ok(Message::Close(frame))]),
         ReadLoopContext {
-            peer_close: Arc::clone(&peer_close),
+            handshake: Arc::clone(&handshake),
             control_tx: control_tx.clone(),
             runtime: worker
                 .connect_target
@@ -287,7 +287,7 @@ fn install_reader_frame(
     ));
     worker.active_io = Some(ActiveIo {
         generation: GENERATION,
-        peer_close,
+        handshake,
         cancel,
         control_tx,
         read_handle,
@@ -568,8 +568,8 @@ async fn observed_close_survives_control_lane_overflow_and_closed_lane() -> Test
 async fn stop_snapshots_after_join_and_discards_an_old_generations_observation() -> TestResult {
     for old_generation in [false, true] {
         let (_inner, mut worker, mut events) = connected_worker().await?;
-        let peer_close = Arc::new(PeerCloseObservation::new());
-        let reader_close = Arc::clone(&peer_close);
+        let handshake = Arc::new(CloseHandshake::default());
+        let reader_close = Arc::clone(&handshake);
         let close = PeerClose::from_frame(Some(&close_frame()))?;
         let cancel = CancellationToken::new();
         let read_cancel = cancel.clone();
@@ -581,12 +581,12 @@ async fn stop_snapshots_after_join_and_discards_an_old_generations_observation()
             } else {
                 GENERATION
             },
-            peer_close,
+            handshake,
             cancel,
             control_tx,
             read_handle: tokio::spawn(async move {
                 read_cancel.cancelled().await;
-                let _ = reader_close.set(close);
+                let _ = reader_close.peer.set(close);
             }),
             write_handle: tokio::spawn(async move {
                 write_cancel.cancelled().await;
@@ -624,16 +624,18 @@ async fn stop_snapshots_after_join_and_discards_an_old_generations_observation()
 #[tokio::test(start_paused = true)]
 async fn forced_abort_keeps_previously_observed_close_within_the_close_budget() -> TestResult {
     let (_inner, mut worker, mut events) = connected_worker().await?;
-    let peer_close = Arc::new(PeerCloseObservation::new());
+    let handshake = Arc::new(CloseHandshake::default());
     let close = PeerClose::from_frame(Some(&close_frame()))?;
-    check!(peer_close.set(close).is_ok())?;
+    check!(handshake.peer.set(close).is_ok())?;
     let (control_tx, _controls) = mpsc::channel(1);
     worker.active_io = Some(ActiveIo {
         generation: GENERATION,
-        peer_close,
+        handshake,
         cancel: CancellationToken::new(),
         control_tx,
-        read_handle: tokio::spawn(std::future::pending()),
+        // One handle completes before the deadline; only the uncooperative
+        // writer needs aborting. The completed reader cannot be polled twice.
+        read_handle: tokio::spawn(async {}),
         write_handle: tokio::spawn(std::future::pending()),
     });
     let started = Instant::now();
@@ -790,6 +792,7 @@ async fn failed_writer_close_ack_preserves_error(code: u16) -> TestResult {
             ))),
         },
         WriteLoopContext {
+            handshake: Arc::clone(&active.handshake),
             cancel_domain_gate: None,
             queue: Arc::clone(&worker.queue),
             urgent_queue: Arc::clone(&worker.urgent_queue),

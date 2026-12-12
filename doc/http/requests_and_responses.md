@@ -26,12 +26,9 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 Each Rust block is a separate program: copy one block to `src/main.rs` and run
 `cargo check` to compile it. The upload example uses the storage URL supplied by
@@ -146,7 +143,7 @@ async fn main() -> Result<(), open_net::NetError> {
 
 ### Required features
 
-`http-client`. For a consumer using these new APIs, see [checkout setup](README.md#try-file-uploads-and-sse-events-from-a-checkout).
+`http-client`. For a local dependency, see [checkout setup](README.md#try-file-uploads-and-sse-events-from-a-checkout).
 
 ### Function signature
 
@@ -170,7 +167,7 @@ Use a signed target compatible with the [shared request rules](#shared-request-r
 
 ### Callback parameters
 
-For an upload without progress reporting, use `let response = client.upload(builder, file, length).await?;`. The example below uses `InspectReader` to count bytes read from the file. A Tokio watch channel lets the UI consume the latest count while the PUT runs. Only the storage response confirms acceptance.
+For an upload without progress reporting, use `let response = client.upload(builder, file, length).await?;`. The example below uses `InspectReader` to count bytes read from the file. A watch channel lets the UI consume the latest count while the PUT runs. Only the storage response confirms acceptance.
 
 ### Return values
 
@@ -472,7 +469,7 @@ async fn main() -> Result<(), open_net::NetError> {
 
 ## `HttpClient::get_bytes()`
 
-Compatibility alias for get(); it returns HttpResponse, not bare Bytes.
+Calls `get()` and returns the full `HttpResponse`. Read its `body()` for the bytes.
 
 ### Required features
 
@@ -529,7 +526,7 @@ async fn main() -> Result<(), open_net::NetError> {
 
 ## `HttpClient::get_bytes_with_headers()`
 
-Compatibility alias for get_with_headers(); it returns HttpResponse.
+Calls `get_with_headers()` and returns the full `HttpResponse`.
 
 ### Required features
 
@@ -658,8 +655,9 @@ fn main() -> Result<(), open_net::NetError> {
 ### Required features
 
 `http-client`. JSON response decoding requires no extra open-net feature.
-This page declares `serde_json` for its example output type; an application
-using its own derived type should also add `serde` with its `derive` feature.
+The example uses the JSON value type provided by the dependencies above.
+For a custom output type, enable derive support in your serialization dependency
+and derive `Deserialize` on the type.
 
 ### Fields and function signatures
 
@@ -685,7 +683,7 @@ it available. `HttpResponseResult` is `Result<HttpResponse, NetError>`.
 | `content_type(&self) -> Option<&str>` | Valid string header value, or None if absent or invalid. |
 | `is_success(&self) -> bool` | True for 2xx, regardless of body content. |
 | `text(&self) -> Result<&str, std::str::Utf8Error>` | Borrowed UTF-8 body; invalid UTF-8 is a Utf8Error, not NetError. No charset conversion. |
-| `json<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error>` | Owned decoded value; invalid JSON or an incompatible shape is a serde_json::Error. Does not require or check Content-Type. |
+| `json<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error>` | Returns an owned value. Invalid JSON or an incompatible shape causes a decoding error. Does not require or check Content-Type. |
 | `check_status(&self, policy: HttpStatusPolicy) -> Result<(), NetError>` | Ok for accepted status; otherwise ErrorKind::HttpStatus with `http_status()` set. Body remains accessible. |
 | `HttpStatusPolicy::accepts(self, status: StatusCode) -> bool` | Classifies only the supplied status, without generating an error. |
 
@@ -1509,7 +1507,7 @@ Not applicable.
 
 ### Return values
 
-`Ok(value)` owns the decoded T. `Err(serde_json::Error)` reports invalid JSON or an incompatible target shape.
+`Ok(value)` owns the decoded T. Decoding fails for invalid JSON or an incompatible target shape.
 
 ### Errors and behavior
 
@@ -2086,7 +2084,7 @@ The request's total budget starts when it is polled for admission. It excludes
 client lookup/creation and earlier application work. If those operations share
 one application deadline, bound them separately, compute the remaining duration
 before building the request, and reject an exhausted budget instead of passing
-zero. Keep [the caller's Tokio runtime](README.md#start-here) alive while requests
+zero. Keep [the caller's runtime](README.md#start-here) alive while requests
 or open streams use it; the Future API requires that runtime as well.
 Shutdown itself can be awaited without that runtime because the SDK
 owns cleanup.

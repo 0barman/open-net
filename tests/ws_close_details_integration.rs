@@ -4,7 +4,7 @@
 mod session;
 
 use futures::{SinkExt, StreamExt};
-use open_net::error::ErrorKind;
+use open_net::error::{ErrorKind, ErrorStage};
 use open_net::ws::{ConnectOptions, ReconnectPolicy, WebSocketClientConfig};
 use open_net::ws::{
     ConnectionEvent, ConnectionEventKind as Kind, ConnectionInfo, IoEndKind, SessionEnd,
@@ -17,7 +17,7 @@ use std::future::Future;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::{protocol::CloseFrame, Error as WsError, Message};
 
@@ -37,6 +37,10 @@ async fn bounded<T>(future: impl Future<Output = T>) -> TestResult<T> {
 
 enum Ending {
     Close(Option<CloseFrame>),
+    LocalClose {
+        received: oneshot::Sender<Option<CloseFrame>>,
+        reply: bool,
+    },
     Eof,
     Reset,
     InvalidFrame(Vec<u8>),
@@ -72,6 +76,19 @@ impl Peer {
                                 Some(Err(error)) => return Err(error.into()),
                                 Some(Ok(_)) => bounded(socket.flush()).await??,
                             }
+                        }
+                    }
+                    Ending::LocalClose { received, reply } => {
+                        let Some(Ok(Message::Close(frame))) = bounded(socket.next()).await? else {
+                            return Err("peer expected a local Close".into());
+                        };
+                        received.send(frame).map_err(|_| "Close observer dropped")?;
+                        if reply {
+                            bounded(commands.recv())
+                                .await?
+                                .ok_or("reply gate dropped")?;
+                            // Reading Close queues the tungstenite echo. Release it only at the gate.
+                            bounded(socket.flush()).await??;
                         }
                     }
                     Ending::Eof => {}
@@ -374,40 +391,148 @@ async fn eof_reset_and_invalid_frames_do_not_fabricate_a_peer_close() -> TestRes
 }
 
 #[tokio::test]
-async fn local_disconnect_remains_local_without_an_observed_reply() -> TestResult {
+async fn local_close_with_silent_peer_reports_close_timeout_to_callers_and_events() -> TestResult {
     let peer = Peer::start(vec![Ending::Silent]).await?;
     let net = OpenNet::new()?;
     let client = create(&net, "close-details-local").await?;
     let mut events = bounded(session::observe(&client, options(&peer.url, false))).await??;
     let (sequence, initial) = established(&mut events, 1).await?;
     peer.release()?;
-    bounded(events.session.close()).await??;
+    let error = bounded(events.session.close())
+        .await?
+        .expect_err("silent peer acknowledged Close");
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(error.context().stage, Some(ErrorStage::Close));
     let event = next(&mut events).await?;
     let Kind::Disconnected { connection, end } = &event.kind else {
         return Err("local close omitted Disconnected".into());
     };
     same_connection(&initial, connection)?;
-    check(
-        Some(event.sequence) == sequence.checked_add(1)
-            && end.reason == TerminationReason::LocalClose
-            && end.error.is_none()
-            && end.peer_close.is_none()
-            && end.io_end.is_none(),
-        "local close fabricated a remote failure or changed ordering",
-    )?;
-    let terminal = closed(&mut events, event.sequence).await??;
-    check(
-        terminal.reason == TerminationReason::LocalClose
-            && terminal.last_connection.as_ref().is_some_and(|last| {
-                last.reason == TerminationReason::LocalClose
-                    && last.error.is_none()
-                    && last.peer_close.is_none()
-                    && last.io_end.is_none()
-            }),
-        "local Closed did not retain its successful physical end",
-    )?;
+    assert_eq!(sequence + 1, event.sequence);
+    assert_eq!(end.reason, TerminationReason::IoFailure);
+    assert!(end.peer_close.is_none());
+    let physical = end.error.as_ref().ok_or("physical close timeout missing")?;
+    assert_eq!(physical.kind(), error.kind());
+    assert_eq!(physical.context().stage, error.context().stage);
+    let terminal = closed(&mut events, event.sequence)
+        .await?
+        .expect_err("silent close succeeded");
+    assert_eq!(terminal.kind(), error.kind());
+    assert_eq!(terminal.context().stage, error.context().stage);
     peer.stop().await?;
     bounded(net.destroy_ws_client("close-details-local")).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_close_waits_for_the_peer_and_publishes_one_shared_handshake_result() -> TestResult {
+    let (received, request) = oneshot::channel();
+    let peer = Peer::start(vec![Ending::LocalClose {
+        received,
+        reply: true,
+    }])
+    .await?;
+    let net = OpenNet::new()?;
+    let client = net
+        .create_ws_client_with_config(
+            "gated-close",
+            WebSocketClientConfig {
+                heartbeat: None,
+                close_timeout: Duration::from_secs(3),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let session = bounded(client.connect(options(&peer.url, false))).await??;
+    let first = session.close_with(open_net::ws::CloseFrame::new(1000, "first")?);
+    let mut first = std::pin::pin!(first);
+    assert!(futures::poll!(&mut first).is_pending());
+    peer.release()?;
+    let frame = bounded(request)
+        .await??
+        .ok_or("first Close lacked its payload")?;
+    assert_eq!(u16::from(frame.code), 1000);
+    assert_eq!(frame.reason.as_str(), "first");
+    let mut later =
+        std::pin::pin!(session.close_with(open_net::ws::CloseFrame::new(1001, "later")?));
+    let mut observer = std::pin::pin!(session.closed());
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut later).is_pending());
+    assert!(futures::poll!(&mut observer).is_pending());
+    peer.release()?;
+    let (a, b, c) = bounded(async { tokio::join!(first, later, observer) }).await?;
+    for end in [a?, b?, c?] {
+        assert_eq!(end.reason, TerminationReason::LocalClose);
+        let close = end
+            .last_connection
+            .and_then(|connection| connection.peer_close)
+            .ok_or("successful close omitted the peer reply")?;
+        assert_eq!(close.code, Some(1000));
+        assert_eq!(close.reason, "first");
+    }
+    peer.finish().await?;
+    net.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_pending_close_releases_the_session_before_its_deadline() -> TestResult {
+    let (received, request) = oneshot::channel();
+    let peer = Peer::start(vec![Ending::LocalClose {
+        received,
+        reply: true,
+    }])
+    .await?;
+    let net = OpenNet::new()?;
+    let client = net
+        .create_ws_client_with_config(
+            "cancel-during-close",
+            WebSocketClientConfig {
+                close_timeout: Duration::from_secs(30),
+                heartbeat: None,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let session = bounded(client.connect(options(&peer.url, false))).await??;
+    let mut close = std::pin::pin!(session.close());
+    assert!(futures::poll!(&mut close).is_pending());
+    peer.release()?;
+    bounded(request).await??;
+    assert!(session.cancel());
+    let (caller, observer) = bounded(async { tokio::join!(close, session.closed()) }).await?;
+    for result in [caller, observer] {
+        assert_eq!(
+            result.expect_err("cancelled handshake succeeded").kind(),
+            ErrorKind::Cancelled
+        );
+    }
+    peer.stop().await?;
+    net.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_eof_after_local_close_without_reply_is_a_close_stage_error() -> TestResult {
+    let (received, request) = oneshot::channel();
+    let peer = Peer::start(vec![Ending::LocalClose {
+        received,
+        reply: false,
+    }])
+    .await?;
+    let net = OpenNet::new()?;
+    let client = create(&net, "close-eof").await?;
+    let session = bounded(client.connect(options(&peer.url, false))).await??;
+    peer.release()?;
+    let error = bounded(session.close())
+        .await?
+        .expect_err("TCP EOF counted as Close");
+    bounded(request).await??;
+    assert_eq!(error.context().stage, Some(ErrorStage::Close));
+    assert_eq!(error.context().io_end, Some(IoEndKind::UnexpectedEof));
+    assert!(error.context().peer_close.is_none());
+    peer.finish().await?;
+    net.shutdown().await?;
     Ok(())
 }
 

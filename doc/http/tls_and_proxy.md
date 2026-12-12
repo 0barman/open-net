@@ -1,6 +1,6 @@
 # TLS certificates and HTTP proxies
 
-Required transport feature: `http-client`. Client creation also requires a rustls
+Enable `http-client`. Client creation also requires a
 cryptographic provider supplied by the application, explicitly per client or as
 a host-installed process provider. HTTPS, custom
 trust roots, mutual TLS and explicit HTTP proxies need no other open-net feature.
@@ -19,12 +19,9 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 The examples validate configuration offline. Fallible `with_*` methods that take `self` consume the input configuration on both success and error; `Err(NetError)` does not return the original object. Clone first if you need to retain a previous configuration for another attempt. A real request also needs a reachable server, a valid hostname/certificate chain and, when configured, a working proxy.
 
@@ -37,7 +34,7 @@ HttpTlsConfig::with_crypto_provider(self, provider: Arc<open_net::tls::CryptoPro
 HttpTlsConfig::crypto_provider(&self) -> Option<&Arc<open_net::tls::CryptoProvider>>
 ```
 
-An explicitly configured provider takes precedence over the process-wide rustls
+An explicitly configured provider takes precedence over the process-wide
 provider. open-net has no built-in provider or fallback and never installs a
 process-wide provider. With no available provider,
 client creation returns `InvalidConfig` for `tls.provider`, including for an
@@ -54,8 +51,8 @@ unavailable. `HttpTlsConfig::default()` has no explicit choice. See the
 
 ### Required features
 
-`http-client`, plus an application dependency providing compatible rustls
-cryptography. open-net has no provider feature.
+`http-client`, plus an application dependency that supplies an
+`open_net::tls::CryptoProvider`. open-net has no provider feature.
 
 ### Function signature
 
@@ -152,7 +149,7 @@ HttpClientConfig::with_tls(self, tls: HttpTlsConfig) -> Self
 
 ### Steps
 
-Read a CA PEM bundle, choose whether built-in WebPKI roots should remain trusted, add any further bundles, and install the result before creating the client.
+Read a CA PEM bundle, choose whether built-in trust roots should remain trusted, add any further bundles, and install the result before creating the client.
 
 ### Parameters
 
@@ -174,7 +171,7 @@ Root setters return `Ok(HttpTlsConfig)` or `Err(NetError)`. `with_tls` returns t
 
 ### Errors and behavior
 
-Invalid, oversized, empty, mixed-label or malformed material produces `InvalidConfig` for `tls.root_certificates`. Both `with_root_certificates*` methods replace the previously configured custom bundle list and mode; they do not append to that list. `with_additional_root_certificate` retains existing bundles and current mode, and rejects insertion when 128 bundles already exist. The 128-certificate check is per bundle, not an aggregate across all bundles. Trust roots are validated again during connector creation; an empty effective store is rejected. These APIs do not disable certificate or hostname validation. The built-in trust set is WebPKI, not an assertion that the operating system trust store is loaded.
+Invalid, oversized, empty, mixed-label or malformed material produces `InvalidConfig` for `tls.root_certificates`. Both `with_root_certificates*` methods replace the entire custom bundle list and its mode. `with_additional_root_certificate` retains existing bundles and current mode, and rejects insertion when 128 bundles already exist. The 128-certificate check is per bundle, not an aggregate across all bundles. Trust roots are validated again during connector creation; an empty effective store is rejected. These APIs do not disable certificate or hostname validation. The built-in roots come from a bundled trust set. Do not assume the operating system trust store is loaded.
 
 ### Example
 
@@ -321,11 +318,11 @@ including during CONNECT for an HTTPS destination. TLS to the destination does
 not protect that earlier proxy authentication exchange. `HttpsOnly` applies to
 request targets and does not secure an HTTP proxy hop. This HTTP proxy API has
 no HTTPS-proxy constructor or WebSocket-style `RequireTls` policy; do not assume
-the [WebSocket proxy guarantees](../ws_proxy_migration.md) apply here. Keep
+the [WebSocket proxy guarantees](../websocket/proxy.md) apply here. Keep
 credentials off this connection unless the application has separately secured
 and accepted its deployment boundary. The example below supplies no credentials.
 
-With this crate's minimal `http-client` dependency features, automatic discovery reads environment proxy settings; it does not include native operating-system proxy discovery. The cached transport enables native macOS/Windows discovery only when the unified dependency graph enables `hyper-util/client-proxy-system` (for example through `reqwest/system-proxy`). Therefore `with_environment_proxy(true)` is not a promise to use operating-system network settings.
+With only `http-client` enabled, automatic discovery reads proxy settings from the process environment. Discovery of native system settings depends on the platform and the combined features of the application's dependencies. `with_environment_proxy(true)` alone does not guarantee that system settings are used.
 
 `with_proxy` replaces the explicit proxy. `with_environment_proxy(false)` suppresses implicit proxies but does not disable an explicit proxy. The explicit proxy is installed after the environment setting and disables the underlying transport's automatic proxy discovery, so it takes precedence even if `environment_proxy` is true. To remove an explicit proxy before constructing a client, set the public `config.proxy = None`. Actual connection, CONNECT authentication, DNS and TLS failures occur during requests and return transport `NetError`s. The dedicated connect timeout covers proxy setup too.
 
@@ -376,7 +373,7 @@ None.
 
 ### Return values
 
-An owned configuration trusting built-in WebPKI roots, with no custom bundles or client identity.
+An owned configuration trusting built-in trust roots, with no custom bundles or client identity.
 
 ### Errors and behavior
 
@@ -524,7 +521,7 @@ The number of stored PEM bundles as `usize`.
 
 ### Errors and behavior
 
-Infallible. Despite the method name, this counts bundles, not certificates; a bundle containing two certificates contributes one. Built-in WebPKI roots are excluded.
+The method is infallible. It counts each custom bundle once, even if it contains multiple certificates. Built-in trust roots are excluded.
 
 ### Example
 

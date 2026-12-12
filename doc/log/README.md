@@ -44,10 +44,6 @@ thread-safe shared handles into them instead of borrowing stack variables.
 
 ## Record fields and filters
 
-In open-net 0.3.2, records can contain raw HTTP request paths and
-caller-supplied client/thread names. Review and sanitize those records before
-forwarding them to a logger or telemetry service when integrating that release.
-
 | `LogInfo` field | Type | Meaning |
 | --- | --- | --- |
 | `log_type` | `LogType` | Explicit origin, independent of the tag text. |
@@ -61,18 +57,15 @@ Tags keep the supplied operation unchanged for every origin, such as
 `start_session` or `send`. No origin, SDK prefix or severity suffix is added.
 Origin and severity are available in `log_type` and `level` respectively.
 
-Library-generated HTTP and client-lifecycle records omit raw request paths and
-caller-supplied client/thread names. Names remain available to the client
-creation, lookup and destruction APIs. Operation tags, status, error
-classification and other diagnostic fields remain available.
+Library-generated HTTP and client lifecycle records omit the raw request
+`path` and caller-supplied `thread_name`. If there are no diagnostic fields,
+`content` is `{}`. Use the operation tag, status and error classification to
+correlate events. Client creation, lookup and destruction still use the names
+you supply. The exported logging macros serialize your arguments directly.
+Remove sensitive data from custom records before forwarding them.
 
-Migration: consumers of these records must no longer expect `path` or
-caller-supplied `thread_name` fields. Records that previously contained only
-one of those fields now have `{}` content. The exported logging macros still
-serialize application-supplied arguments; this omission does not filter custom
-application records.
-
-Origins are `None`, `Database`, `Engine`, `WSS`, `WSC`, `Common` and `HTTP`.
+The available origins are `None`, `Database`, `Engine`, `WSS`, `WSC`, `Common`,
+`HTTP` and `TCP`.
 Only explicitly listed origins match. Choosing `WSC` observes matching WebSocket
 client records across the process, not just one named client; `Common` can also
 contain shared-library activity used by other modules. An empty list is invalid.
@@ -92,11 +85,6 @@ inside log arguments; concurrent listener changes can also occur after the
 interest check.
 
 ## Default Debug privacy boundary
-
-In open-net 0.3.2, `HttpRequest` used a redacted summary only with
-`http-client-cookies` enabled, and several WebSocket values used derived
-`Debug` output that could include their contents. Review those values before
-logging them when maintaining an application on that release.
 
 `HttpRequest` uses the same privacy boundary in every HTTP feature combination,
 including builds without `http-client-cookies`. Its `Debug` output reports the
@@ -120,15 +108,13 @@ These summaries also apply when these values appear inside responses, incoming
 messages, task events, request options, handles and builders. Metadata keys and
 values, business identifiers, message bodies, Ping/Pong contents and close
 reasons are omitted. SDK client, session, connection and operation identifiers
-remain available for correlation. The omission of these original values is
-the privacy contract; exact `Debug` text is not a stable serialization format.
+remain available for correlation. The exact `Debug` text can vary, so avoid
+parsing it as a serialization format.
 
-Migration: log consumers that parsed original values from `Debug` must use the
-summary fields for diagnostics. Existing fields and getters still expose the
-original data for protocol processing, and `RequestId::Display` still prints
-the original identifier. Explicitly formatting those fields, getters or
-`RequestId` with `{}` bypasses these summaries. Neither the `Debug`
-implementations nor the logging macros filter application-supplied strings.
+Use the summary fields for diagnostics. Fields and getters expose the original
+data for protocol processing. Explicitly formatting those values or using
+`Display` on a `RequestId` can reveal the original data, including the
+identifier. The logging macros do not filter application-supplied strings.
 This boundary does not cover arbitrary error source chains; top-level error
 formatting and source traversal are separate behaviors.
 
@@ -164,7 +150,7 @@ process each record promptly. Drop the handle when observation should end.
 ### Callback parameters
 
 One owned `LogInfo`, delivered sequentially on this subscription's dedicated OS
-thread. The closure returns `()`. It does not run on an application Tokio worker.
+thread. The closure returns `()`. It runs independently of application runtime workers.
 
 ### Return values
 
@@ -682,7 +668,7 @@ fn main() -> std::io::Result<()> {
 
 ## LogSubscription::dropped_count()
 
-Read the compatibility counter for queue-slot exhaustion.
+Read the counter for queue-slot exhaustion.
 
 ### Required features
 
@@ -816,7 +802,7 @@ is closed.
 
 Each registration has a dedicated OS callback thread. One subscription's
 callbacks are sequential; separate subscriptions execute independently. A
-callback should not assume a Tokio reactor is entered. Send asynchronous work
+callback cannot assume an async runtime is active. Send asynchronous work
 to an application-owned runtime or channel, and bound that downstream storage
 separately. SDK counters cannot report records your own channel rejects.
 
