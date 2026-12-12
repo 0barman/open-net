@@ -36,12 +36,9 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 Each Rust block is a separate program: copy one block to `src/main.rs` and run
 `cargo check` to compile it. Examples that send requests need an HTTP server at
@@ -63,21 +60,19 @@ and shutdown coordination; it does not duplicate request methods.
 without blocking the async executor thread. `?` returns an error to the caller.
 `Result<T, E>` contains either `Ok(T)` or `Err(E)`. Moving a request transfers its
 ownership. `client.clone()` creates another handle to the same workers, capacity
-and shutdown state, not an independent client. The SDK owns its worker lanes,
-but those lanes do not replace the caller's Tokio runtime. Poll response-returning
-requests and waiting admission methods inside an active Tokio runtime with time
-enabled: their admission/total deadlines can create Tokio timers on the caller.
-Opening `stream()` or `sse()` additionally uses the caller's network I/O driver.
-`shutdown()` and `shutdown_graceful()` can be awaited on another executor without
-a caller Tokio runtime. The SDK owns cleanup; cancelling a shutdown waiter or
-stopping its runtime does not cancel accepted cleanup. This does not remove the
-runtime requirements for requests or open streams described above.
+and shutdown state. Poll response-returning requests and waiting admission
+methods inside the async runtime shown in [Quick start](#quick-start). Enable
+the time driver for admission and total deadlines. Opening `stream()` or `sse()`
+also requires the caller's network I/O driver.
 
-`#[tokio::main]` provides the required runtime in the examples. Synchronous
-applications can own an enabled Tokio runtime and use its `block_on`, as shown
+The SDK owns cleanup. You can await `shutdown()` and `shutdown_graceful()` on
+another executor. Cancelling a shutdown waiter or stopping its runtime leaves
+accepted cleanup running.
+
+Synchronous applications can own the runtime and use its `block_on`, as shown
 in [Synchronous application bridge](#synchronous-application-bridge).
-Immediate `send()`/`send_with_options()` and synchronous configuration accessors
-do not require the caller to enter Tokio; accepted callback work runs on SDK lanes.
+Immediate `send()`, `send_with_options()` and synchronous configuration accessors
+require no runtime on the calling thread. SDK workers run accepted callback work.
 An already opened SDK stream can be consumed on another executor while the
 opening runtime stays alive and drives I/O. A multi-thread runtime continues
 driving its workers between `block_on` calls; a current-thread runtime needs to
@@ -85,7 +80,7 @@ keep being driven. See [stream lifetime](streaming_and_sse.md#stream-lifetime-an
 
 The `--no-default-features` flag disables the default WebSocket selection for
 this dependency. Adding only `--features http-client` keeps the WebSocket default. Neither transport feature
-selects a cryptographic provider. Configure a rustls provider with
+selects a cryptographic provider. Configure a provider with
 `HttpTlsConfig::with_crypto_provider` or initialize it in the host application
 before client creation; see [TLS providers](../tls.md).
 Cargo features are additive across dependencies. Response JSON decoding is
@@ -292,7 +287,7 @@ but leaves their registry name reserved; destroy the client to release the name.
 | `OpenNet::new_with_config(config: OpenNetConfig) -> Result<Self, NetError>` | Engine configuration by value | New engine, or invalid configuration/runtime failure. HTTP settings still belong to HttpClientConfig. |
 | `async create_http_client_with_config(&self, thread_name: &str, config: HttpClientConfig) -> Result<HttpClient, NetError>` | Name and owned configuration | Shared handle bound to the engine's network context. `ClientAlreadyExists` for a reserved name; input/configuration/runtime errors otherwise. |
 | `get_http_client(&self, thread_name: &str) -> Result<HttpClient, NetError>` | Name | A clone of the same handle. `ClientNotFound` if absent; `ConnectionClosing` while creating/closing; `InvalidInput` if blank. |
-| `async destroy_http_client(&self, thread_name: &str) -> Result<(), NetError>` | Name | `Ok(())` after cancellation, callbacks and worker cleanup; releases the name. Missing name returns `ClientNotFound`; a legacy creating/closing slot returns `ConnectionClosing`; a managed slot joins its shared shutdown. |
+| `async destroy_http_client(&self, thread_name: &str) -> Result<(), NetError>` | Name | `Ok(())` confirms cancellation, callback completion, worker cleanup and name release. A missing name returns `ClientNotFound`. Direct registrations return `ConnectionClosing` during creation or destruction. Managed registrations share one shutdown operation. |
 
 The engine constructors have complete per-function descriptions in
 [OpenNet::new](../net_status/README.md#opennetnew) and
@@ -353,8 +348,8 @@ async fn main() -> Result<(), open_net::NetError> {
 This offline program creates and explicitly shuts down workers from ordinary
 synchronous `main`. `enable_all()` enables the runtime's I/O and time drivers.
 Keep this runtime for the lifetime of asynchronous HTTP use; do not create and
-drop a temporary runtime around each streamed request. Within an existing Tokio
-async function, use `.await` directly instead of nesting `block_on`.
+drop a temporary runtime around each streamed request. Inside an async function,
+use `.await` directly and avoid nesting `block_on`.
 
 ```rust
 use open_net::api::http::{HttpClient, HttpClientConfig};
@@ -480,7 +475,7 @@ Not applicable.
 
 ### Errors and behavior
 
-`ClientNotFound` means no registration exists; `ConnectionClosing` means a legacy registration is creating/closing. A managed registration instead begins or joins its shared shutdown, including when it has never initialized. Destruction closes admission and cancels accepted work while allowing callbacks to finish. Once submitted, the destruction job continues if its waiting future is dropped. Existing clones remain closed.
+`ClientNotFound` means no registration exists. For a client registered with `create_http_client_with_config`, `ConnectionClosing` means creation or destruction is in progress. Destroying a managed registration starts or joins its shared shutdown, even before initialization. Destruction closes admission and cancels accepted work while allowing callbacks to finish. Once submitted, the destruction job continues if its waiting future is dropped. Existing clones remain closed.
 
 ### Example
 

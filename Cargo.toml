@@ -3,10 +3,10 @@ name = "open-net"
 # Development: `0.1.0-alpha.1`
 # Public beta: `0.1.0-beta.1`, with bug fixes released as `beta.2`, `beta.3`, etc.
 # Release candidate: `0.1.0-rc.1`
-version = "0.4.0"
+version = "0.5.0-beta.1"
 edition = "2021"
 rust-version = "1.89"
-description = "A cross-platform async networking library for Rust with HTTP and WebSocket clients, network status monitoring, configurable retries, WebSocket reconnection and heartbeats, and managed client lifecycles. Reuse common networking infrastructure across applications to avoid repeated implementation and debugging, helping save development time and AI coding tokens."
+description = "A cross-platform async networking library for Rust with TCP, HTTP and WebSocket clients, network status monitoring, configurable retries, reconnection, heartbeats and managed client lifecycles."
 license = "Apache-2.0"
 repository = "https://github.com/0barman/open-net"
 documentation = "https://docs.rs/open-net"
@@ -16,6 +16,29 @@ readme = "README.md"
 # Integration tests stay in the repository. Shared unit-test fixtures under
 # src/test_fixtures keep the published crate's library tests self-contained.
 include = ["/src/**", "/libs/common/src/**", "/libs/retry/src/**", "/examples/**", "/doc/**", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/rust-toolchain.toml", "/rustfmt.toml"]
+
+[package.metadata.docs.rs]
+features = ["tcp-client", "tcp-client-tls"]
+
+[[example]]
+name = "tcp_candidates"
+required-features = ["tcp-client"]
+
+[[example]]
+name = "tcp_managed_upload"
+required-features = ["tcp-client"]
+
+[[example]]
+name = "tcp_frames"
+required-features = ["tcp-client"]
+
+[[example]]
+name = "tcp_raw"
+required-features = ["tcp-client"]
+
+[[example]]
+name = "tcp_tls"
+required-features = ["tcp-client-tls"]
 
 [[example]]
 name = "examples_messages"
@@ -55,8 +78,10 @@ required-features = ["net-status"]
 
 [features]
 default = ["ws-client"]
+tcp-client = ["tokio/net", "tokio/io-util", "dep:socket2"]
+tcp-client-tls = ["tcp-client", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
 # Passive, lazily activated diagnostics. This feature enables no transport.
-quality-doctor = []
+quality-doctor = ["dep:crossbeam-queue"]
 # Shared monitoring and LAN discovery. Transports enable this capability because
 # their existing network observation and lifecycle contracts depend on it.
 net-status = ["dep:if-addrs", "dep:n0-watcher", "dep:netwatch", "dep:windows", "dep:core-foundation", "dep:cc"]
@@ -81,6 +106,7 @@ http-client-auth = ["http-client", "dep:base64"]
 http-client-codecs = ["http-client", "dep:serde_qs", "dep:getrandom"]
 
 [dependencies]
+crossbeam-queue = { version = "0.3.12", optional = true }
 serde_json = "1.0.151"
 serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.53.1", default-features = false, features = [

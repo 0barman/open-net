@@ -1,7 +1,7 @@
 # QualityDoctor developer guide
 
-QualityDoctor provides passive, bounded diagnostics for open-net HTTP and
-WebSocket operations. Use it to inspect where the SDK spent time, correlate
+QualityDoctor provides passive, bounded diagnostics for open-net HTTP,
+WebSocket and TCP operations. Use it to inspect where the SDK spent time, correlate
 operations with connection attempts, observe incomplete work, and export a safe
 diagnostic snapshot. The public API is available through `open_net::quality`.
 
@@ -21,40 +21,43 @@ Collection requires three independent steps:
 3. Call that owner's `quality_doctor()` accessor before starting the operations
    you want to observe.
 
-To compile every example on this page, add both transports to your application.
+To compile every example on this page, add all three transports to your application.
 Each Rust block is a separate program that you can copy to `src/main.rs`.
 
 ```sh
-cargo add open-net --no-default-features --features http-client,ws-client,quality-doctor
+cargo add open-net --no-default-features --features http-client,ws-client,tcp-client,quality-doctor
 cargo add tokio --features macros,rt-multi-thread,time
 ```
 
 For an HTTP-only application, use `http-client,quality-doctor`.
+For native TCP, use `tcp-client,quality-doctor` or `tcp-client-tls,quality-doctor`
+when the application also needs TLS.
 `quality-doctor` enables neither a
 transport nor network monitoring by itself, and is not a default feature.
 `QualityProtocols` selects which compiled transports to observe; it cannot
 enable a missing Cargo feature.
 
 The HTTP and WebSocket examples below explicitly select an application-owned TLS
-provider. To use that provider in your application:
+provider. To use the example provider, run the following command.
 
 ```sh
 cargo add rustls-openssl
 ```
 
-Choose the TLS provider appropriate to your application. QualityDoctor has no
-separate TLS configuration. The normal transport provider requirement applies
-even when the example endpoint uses an unencrypted connection.
+Check the [TLS build requirements](tls.md#build-requirements) for the example
+provider. Choose a provider that fits your application. QualityDoctor uses each
+transport's TLS configuration, including the provider required to construct
+the client for an unencrypted connection.
 
 ### Owners and activation
 
-An engine owns one diagnostic scope shared by its HTTP and WebSocket clients.
+An engine owns one diagnostic scope shared by its HTTP, WebSocket and TCP clients.
 Set the policy with [`OpenNetConfig::with_quality_doctor`](net_status/README.md#opennetconfigwith_quality_doctor).
 Activate it with `OpenNet::quality_doctor()` or a managed HTTP client's
 [`HttpClient::quality_doctor`](http/README.md#httpclientquality_doctor).
-HTTP clients receive owner-allocated diagnostic IDs; WebSocket clients
+HTTP and TCP clients receive owner-allocated diagnostic IDs. WebSocket clients
 use their existing `ClientId` value. Clones retain their client's identity.
-These two ID populations can overlap numerically, so combine client and protocol
+These ID populations can overlap numerically, so combine client and protocol
 filters when selecting one client.
 
 A standalone `HttpClient` owns its own scope, configured with
@@ -332,6 +335,61 @@ handles, receipts, and responses; incoming messages can expose receive-report
 references. A logical retried request and each of its request attempts are
 distinct reports. Select an operation kind before aggregating them.
 
+### Engine-owned TCP diagnostics
+
+Call `net.quality_doctor()` before the first observed operation. A TCP client
+created earlier still uses that owner's collector for subsequent work. Use
+`QualityProtocols::tcp()` to observe just TCP, or `with_tcp(true)` to extend
+an explicit HTTP/WebSocket selection. `QualityProtocols::new(http, websocket)`
+selects HTTP and WebSocket independently and leaves TCP off.
+
+```rust
+use open_net::{
+    quality::{QualityDoctorConfig, QualityOperationKind, QualityProtocol,
+              QualityProtocols, QualityQuery},
+    BoxError, OpenNet, OpenNetConfig,
+};
+
+#[tokio::main]
+async fn main() -> Result<(), BoxError> {
+    let config = QualityDoctorConfig::detailed().with_protocols(QualityProtocols::tcp());
+    let net = OpenNet::new_with_config(OpenNetConfig::default().with_quality_doctor(config))?;
+    let doctor = net.quality_doctor().ok_or("diagnostics disabled")?;
+    let client = net.create_tcp_client("example").await?;
+    let dial = client.connect("127.0.0.1:8080").await;
+    let query = QualityQuery::default()
+        .with_protocol(QualityProtocol::Tcp)
+        .with_kind(QualityOperationKind::Connection);
+    let snapshot = doctor.snapshot(query)?;
+    for report in snapshot.reports() {
+        println!("{:?} {:?}", report.outcome(), report.result_duration());
+    }
+    drop(dial);
+    net.shutdown().await?;
+    Ok(())
+}
+```
+
+Raw streams expose the dial as a connection report. They have no application
+frame boundaries. A managed session reports each connection attempt through
+its application handshake. An address endpoint skips DNS. TLS adds a target
+handshake interval. Interrupted observations can finish with `Unknown`.
+
+For a queued send, retain `TcpSendReceipt::quality_ref()` before awaiting or
+dropping the receipt. Use `doctor.lookup(&reference)` to inspect the same
+logical frame after retries. A retry that enters a new generation increments
+the one-based admission count. Each `Published` milestone carries its own
+generation and attempt. Compare `QueueWait`, `Write` and `Flush` to locate
+delay. Each independently encoded chunk is a separate frame. A successful
+flush says nothing about a peer's business acknowledgement.
+
+Filter `TcpHeartbeat` separately. `heartbeat_schedule_delay()` measures the
+delay until the SDK observed the scheduled probe. The queue and write
+phases explain delays before transmission. `ResponseWait` measures the
+local wait for a configured response after flush. A response can already
+be queued. The value therefore cannot establish network RTT. A matched
+control response does not also count as a received business message.
+
 ## Configure bounded storage and sampling
 
 `QualityDoctorConfig::default()` uses `QualityMode::Off`. `basic()` and
@@ -343,9 +401,9 @@ engine/client constructor validate and report invalid transport configuration.
 | Setting | Default | Meaning and accepted values |
 | --- | --- | --- |
 | Mode | `Off` | `Off` has no collector. `Basic` retains major phase observations. `Detailed` also enables sampled detail and interval lifecycle starts. |
-| Protocols | Compiled HTTP and WebSocket transports | `QualityProtocols::http()`, `websocket()`, `new(http, websocket)`, or `none()`. Selecting an uncompiled protocol is invalid. Selecting none is allowed. |
+| Protocols | Compiled HTTP, WebSocket and TCP transports | `QualityProtocols::http()`, `websocket()`, `tcp()`, `new(http, websocket)`, or `none()`. Add or remove TCP with `with_tcp(bool)`. Selecting an uncompiled protocol is invalid. Selecting none is allowed. |
 | Operation detail rate | `1.0` | `QualitySampling::new` first argument; a finite value in the inclusive range `0.0..=1.0`. Used for all kinds except `Connection`. |
-| Connection detail rate | `1.0` | Second sampling argument; same range, applied to `Connection` reports for either transport. |
+| Connection detail rate | `1.0` | Second sampling argument; same range, applied to `Connection` reports for all transports. |
 | Slow phase threshold | 500 ms | `QualityPolicy::with_slow_phase_threshold`; strictly positive. A retained completed interval at or above this duration can produce a finding. |
 | Failure ratio threshold | `0.2` | `with_failure_ratio_threshold`; finite and in `0.0..=1.0`. The precise denominator is described below. |
 | Minimum samples | 20 | `with_min_samples`; inclusive range `1..=8192`. Gates percentiles and failure-ratio findings, but not individual slow-phase findings. |
@@ -410,14 +468,26 @@ fn main() -> Result<(), open_net::quality::QualityError> {
 }
 ```
 
+TCP, WebSocket and HTTP send diagnostic events through the same bounded
+concurrent queue within an engine. A successful Begin associates the report
+with a small amount of lifecycle state. If the queue fills, this state can
+preserve the first selected result and the final observation boundary, including
+their original times. A reader reconciles them before applying retention. The
+report stays marked `possibly_incomplete` because other events may be missing.
+Readers drain a bounded batch on each call. Events arriving during a read may
+be visible only on the next read.
+
 Finishing a producer releases its active reservation even if the application
-keeps a receipt. Expiring its stored report alone does not release a reservation
-for a producer that has not finished. Retention and history maintenance occur
-when a diagnostic reader drives collection; no expiry worker runs in the
-background. An in-progress record becomes `Expired` when its age reaches
-retention. Its diagnostic finish time is then recorded, after which it is subject
-to terminal-history retention and capacity eviction. A finished record's
-retention age uses its diagnostic finish time.
+keeps a receipt. A final probe drop without an explicit finish records a
+diagnostic cleanup boundary. It cannot establish that the network operation
+succeeded or was cancelled.
+
+A real operation can outlive retention. For example, a reader can expire an
+HTTP observation while the application still holds the response body. This
+does not release the producer reservation or cancel the stream. A reader
+performs all retention and history maintenance. The age of an in-progress
+report starts at Begin, and the age of a terminal report starts at its
+diagnostic finish time.
 
 ## Query, look up, and subscribe
 
@@ -469,7 +539,7 @@ async fn main() -> Result<(), BoxError> {
 
 `with_client_id` accepts the numeric client ID found in a report from the same
 doctor. For WebSocket it is also available from `WebSocketClient::id().as_u64()`;
-HTTP uses a separate diagnostic allocator. Combine this filter with
+HTTP and TCP use owner-allocated identifiers. Combine this filter with
 `with_protocol` to avoid selecting the same number from both populations. The
 number is not a client name, URL, application ID, or cross-process key. All
 specified filters are combined. Querying a protocol with no retained reports
@@ -596,11 +666,12 @@ not filtered to a particular request population.
 `try_recv()` drives collection synchronously and returns either an update,
 `QualityTryRecvError::Empty`, or `Closed`. It needs no application timer.
 `recv().await` returns `Ok(Some(update))`, `Ok(None)` after closure and draining,
-or a diagnostic error. While an empty receiver waits, it uses the caller's Tokio
-time driver and configured polling interval. No persistent SDK consumer task is
-created, and producers do not invoke subscriber wakers. A missing runtime or
-time driver returns `RuntimeUnavailable` when waiting is needed. Timer-panic
-recovery requires Rust's unwinding behavior; an aborting panic cannot be caught.
+or a diagnostic error. An empty receiver waits using the configured polling
+interval and the timer in the application runtime shown in the example.
+There is no persistent consumer task. Producers do not wake subscribers.
+When a wait is necessary, a missing runtime or timer returns
+`RuntimeUnavailable`. Recovery from a timer panic requires unwinding.
+If the host aborts on panic, that failure cannot be caught.
 
 Calling `unsubscribe()` or dropping the receiver removes it from the collector;
 this never cancels network operations. Explicit `unsubscribe()` makes subsequent
@@ -619,7 +690,7 @@ loss count.
 | `OwnerClosed` | Attempt to create a new subscription after owner closure. |
 | `CollectorFailed` | The collector cannot safely provide the requested operation, for example after an internal synchronization failure. |
 | `ExportFailed` | Explicit JSON serialization failed. |
-| `RuntimeUnavailable` | An asynchronous subscription wait requires an available Tokio runtime and time driver. |
+| `RuntimeUnavailable` | An asynchronous subscription wait requires the application runtime shown above with its timer enabled. |
 
 `QualityDoctorState::Running` means collection accepts observations. `Closed`
 means owner shutdown or destruction closed ingress; `Failed` means collection
@@ -659,7 +730,10 @@ physical-connection IDs.
 | `WsRequestOperation` | Logical WebSocket request operation that can manage multiple request attempts. Child request reports can refer to it through `parent()`. |
 | `WsHeartbeat` | Observation of an existing WebSocket heartbeat exchange; it does not initiate another heartbeat. |
 | `WsReceive` | One incoming WebSocket text or binary message through SDK routing/dispatch boundaries. Ping, Pong, and Close frames do not create this report kind. |
-| `Connection` | One HTTP connector invocation or WebSocket connection-attempt observation, not a persistent connection's full lifetime. |
+| `TcpMessage` | One managed TCP application frame, including its queue admissions, writes and retries. |
+| `TcpReceive` | One complete TCP business frame during routing into the receive queue. |
+| `TcpHeartbeat` | One TCP probe through write and optional response matching. Each retry has its own report. |
+| `Connection` | One HTTP connector invocation, WebSocket connection attempt, raw TCP dial or managed TCP connection attempt. |
 | `Heartbeat` | Generic public heartbeat category; the WebSocket adapter emits `WsHeartbeat`. Do not assume every enum variant has an active producer. |
 
 `OperationReport` and `ConnectionReport` are aliases of `QualityReport`; their
@@ -671,8 +745,8 @@ and protocol when consuming them.
 | Getter | Value source and interpretation |
 | --- | --- |
 | `reference()` | Opaque reference allocated when a producer begins an observed operation. |
-| `protocol()` | HTTP or WebSocket adapter that emitted the begin observation. |
-| `client_id()` | HTTP: owner-allocated diagnostic identity. WebSocket: existing `ClientId::as_u64()` captured by the session runtime. Interpret with scope and protocol because these allocation domains can overlap; no client name or address is retained. |
+| `protocol()` | HTTP, WebSocket or TCP adapter that emitted the begin observation. |
+| `client_id()` | HTTP and TCP use owner-allocated diagnostic identities. WebSocket: existing `ClientId::as_u64()` captured by the session runtime. Interpret with scope and protocol because these allocation domains can overlap; no client name or address is retained. |
 | `revision()` | Collector-wide revision assigned when this report last changed. Revisions can skip values because other reports, counters, or retention also change. They are not per-report event counts. |
 | `started_offset()` | Timestamp of the accepted producer begin event, measured from the collector epoch. Earlier API work outside that instrumentation is not included. |
 | `result_offset()` | Timestamp of the first retained result-selection event. `None` means no such event was retained, regardless of the underlying network result. Even `QualityOutcome::Unknown` can have a retained result timestamp. A transport stream normally selects its result at body termination rather than header return. |
@@ -689,7 +763,8 @@ and protocol when consuming them.
 | `phase_activity()` | Detailed sampled interval lifecycle entries. Milestones are excluded. Empty for Basic and unsampled reports. |
 | `active_phases()` | Iterator over lifecycle entries whose retained state is `Running`; it can be stale when evidence was lost. |
 | `associations()` | Latest retained report-level identities supplied by transport adapters, described below. |
-| `payload_bytes()` | Latest retained cumulative adapter payload counter. HTTP counts consumed response-body bytes; WebSocket send/request attempts count prepared outbound message bytes and receive reports count incoming message payload bytes. This excludes headers, frame overhead, TLS, retransmissions, and request-upload accounting for HTTP. Connection/heartbeat/logical-parent records may have no byte contribution. |
+| `tcp_priority()`, `tcp_replay_safety()` | TCP priority for an observed send or heartbeat and the replay policy for eligible application retries. Both fields are optional. |
+| `payload_bytes()` | Latest retained cumulative adapter payload counter. TCP counts each logical wire frame once, including application framing, before transport encoding. HTTP counts consumed response-body bytes. WebSocket send/request attempts count prepared outbound message bytes and receive reports count incoming message payload bytes. HTTP and WebSocket payload counts exclude headers, frame overhead, TLS, retransmissions, and HTTP request-upload accounting. Connection/heartbeat/logical-parent records may have no byte contribution. |
 | `dropped_phases()` | Retained count of logical phase observations omitted because the phase allowance or view capacity was exhausted. It does not count ingress drops, sampling exclusions, or unsupported phases. |
 | `possibly_incomplete()` | Conservative evidence that expected observations may be missing: ingress loss, phase exhaustion, unclosed intervals, expiry, owner closure, or completion without a known result can set it. It is not a request-failure flag. |
 | `counters_saturated()` | A retained report-local numeric accumulation overflowed and was clamped. Treat affected counts as lower bounds. |
@@ -725,7 +800,7 @@ deadline-exceeded errors to `Timeout`, and other kinds to `Failed`.
 | Observation state | Interpretation |
 | --- | --- |
 | `InProgress` | Begin was retained but no terminal observation boundary has been processed. A selected result can already exist while delivery or cleanup continues. |
-| `Completed` | Producer finish was retained. Check outcome and completeness separately; completion does not promise all phases or a known result. |
+| `Completed` | A reader observed the end of diagnostic tracking directly or through recovery. Inspect outcome and completeness separately. |
 | `Expired` | A reader found an unfinished observation older than retention. No network cancellation is implied. |
 | `OwnerClosed` | A reader closed an unfinished observation after collector closure or failure. Check the doctor's state to distinguish those causes. |
 
@@ -738,11 +813,11 @@ payloads, application request IDs, or network addresses.
 
 | Getter | Source and scope |
 | --- | --- |
-| `attempt()` | HTTP SDK attempt number, starting at one; WebSocket raw-message write-attempt or logical-request retry number, also starting at one; WebSocket connection handshake-attempt identity, starting at zero within a connection cycle. A child `WsRequest` report need not contain the parent's retry number. These populations do not share one numbering scheme. |
+| `attempt()` | TCP dial, heartbeat or successful frame admission count starting at one. HTTP SDK attempt number, starting at one; WebSocket raw-message write-attempt or logical-request retry number, also starting at one; WebSocket connection handshake-attempt identity, starting at zero within a connection cycle. A child `WsRequest` report need not contain the parent's retry number. These populations do not share one numbering scheme. |
 | `hop()` | HTTP redirect hop within an attempt: the original request uses zero and followed redirects increase it. Retries reset the hop. HTTP connector reports copy the initiating operation's attempt/hop when available. |
-| `connection()` | Existing WebSocket connection generation/identity associated with the operation or successful connection attempt. It is scoped to the relevant client/session lifecycle. Exact selected HTTP connection identity is unavailable. |
-| `session()` | Existing WebSocket session identity attached by its runtime, including receive, send, connection, and heartbeat observations where applicable. |
-| `cycle()` | WebSocket connection/reconnection cycle generation. Multiple handshake attempts may belong to one cycle. |
+| `connection()` | Managed TCP or WebSocket connection generation/identity associated with the operation or successful connection attempt. It is scoped to the relevant client/session lifecycle. Exact selected HTTP connection identity is unavailable. |
+| `session()` | Managed TCP or WebSocket session identity attached by its runtime, including receive, send, connection, and heartbeat observations where applicable. |
+| `cycle()` | TCP or WebSocket connection/reconnection cycle generation, or TCP heartbeat probe ID for heartbeat reports. Multiple handshake attempts may belong to one cycle. |
 | `operation()` | Existing WebSocket operation ID when bound to an observed operation control. It is local to its session and not an application request ID. |
 | `parent()` | Related report reference: for example the HTTP operation that initiated a connector invocation, or the logical WebSocket request owning a child attempt. Parentage is diagnostic association, not proof that a connector carried the request. |
 
@@ -804,17 +879,18 @@ in every operation.
 | `ResultSelected` | WebSocket selection of an operation result. The first accepted result is preserved despite later delivery/write observations. |
 | `Connector`, `ConnectorPolled` | Total HTTP connector invocation and first polling of its observed future. A connector can compete with another connection or pool reuse. |
 | `NetworkWait`, `Backoff`, `ConnectionAdmission` | WebSocket network-availability, existing retry/reconnect delay, and connection-attempt admission. HTTP retry backoff is also observed. |
-| `Dns` | Overall WebSocket system lookup call; resolver queueing and actual resolution are not separated. A literal address can still pass through this boundary without a remote DNS exchange. |
-| `TcpConnect`, `TcpCandidate` | WebSocket aggregate TCP connection race and sampled candidate intervals. Candidate success alone does not mean it was selected. |
+| `Dns` | Overall WebSocket or TCP system lookup call; resolver queueing and actual resolution are not separated. A literal address can still pass through this boundary without a remote DNS exchange. |
+| `TcpConnect`, `TcpCandidate` | TCP and WebSocket aggregate connection race and sampled candidate intervals. Candidate success alone does not mean it was selected. |
 | `ProxyTls`, `ProxyConnect`, `Tls`, `WebSocketUpgrade` | WebSocket proxy TLS, proxy tunnel negotiation, target TLS, and WebSocket handshake boundaries when required by configured transport policy. |
 | `SinkReadiness`, `StartSend`, `Flush`, `Written` | WebSocket sink readiness interval, local submission/flush, and existing written milestone. SinkReadiness can include the synchronous start-send attempt; StartSend marks that attempt rather than confirming delivery. These do not acknowledge remote processing. |
 | `ResponseMatched`, `ManualDispatch`, `ManualResolve` | Detailed WebSocket protocol matching, manual response dispatch, and resolution-retirement milestones. ManualDispatch can occur when no receiver is present and does not guarantee delivery. ManualResolve can occur for a stale or failed resolution path and does not certify successful matching. Application processing can contribute to manual-resolution delay. |
 | `Requeue` | WebSocket operation transition toward requeueing; the subsequent queue push can still fail. This does not introduce a diagnostic retry. |
 | `HeartbeatObserved` | The writer observed heartbeat work and created this probe. This is not the timer's scheduled due instant. |
 | `HeartbeatWriteStarted` | The writer is about to attempt a Ping write for this probe. May repeat on a safe write retry; does not establish sink acceptance or peer receipt. |
-| `Heartbeat` | Existing WebSocket heartbeat response-match milestone; no extra heartbeat is sent. |
+| `Heartbeat` | TCP or WebSocket heartbeat response-match milestone; no extra heartbeat is sent. |
 | `PayloadReceived`, `ResponseRouting` | Complete WebSocket text/binary message observation and synchronous SDK response-routing boundary. This is not the arrival time of the first TCP byte. |
-| `ResponseWait` | Public phase vocabulary without an instrumented boundary in the adapters. Consult capabilities rather than assuming it is emitted. |
+| `Write` | TCP writer interval before the final flush. This includes transport backpressure. |
+| `ResponseWait` | TCP heartbeat wait for the configured response following flush. |
 
 WebSocket response matching can win before local flush finishes. A later write
 error must not rewrite that accepted response. Connection reports observe
@@ -913,14 +989,22 @@ interval trends. No counter is a substitute for a transport error counter.
 | --- | --- |
 | `begin_attempted()` | Attempts to begin observations after active collector/protocol gating. Includes attempts later skipped by diagnostic capacity or identity exhaustion. |
 | `begin_enqueued()` | Begin events successfully placed on ingress, after reserving active capacity and a report ID. |
+| `begin_dropped()` | Begin events lost at ingress. The caller receives no report reference for such an operation. |
+| `phase_events_dropped()` | Phase starts, phase ends and milestones lost at ingress. Phase-budget omissions are reported separately by `report.dropped_phases()`. |
+| `result_dropped()` | Result events lost at ingress, including selections later recovered. |
+| `finish_dropped()` | Finish events lost at ingress, including boundaries later recovered. |
+| `result_recovered()` | Reports where a reader restored the selected outcome and original selection time. |
+| `finish_recovered()` | Reports where a reader restored the end of observation from saved lifecycle state. |
+| `unfinished_on_drop()` | Final probe leases dropped during collection without an explicit finish. |
+| `expired_without_finish()` | In-progress records without a terminal observation when retention was applied. This includes genuinely long operations. |
 | `records_observed()` | Begin events processed into retained records by a reader. Can lag enqueued begins. |
 | `active_capacity_skipped()` | Begin attempts refused because all producer reservations were in use. No report/reference is created for that attempt. |
 | `id_exhausted()` | Begin attempts unable to allocate another report identity. Identities never intentionally wrap. |
-| `ingress_dropped()` | Sum of lock-contention and full-queue event drops. It excludes closed/failed rejections. |
-| `ingress_lock_contended_dropped()` | Event submissions whose non-waiting ingress lock acquisition failed because another user held the lock. |
+| `ingress_dropped()` | All dropped ingress events. Closed or failed rejections have separate counters. |
+| `ingress_lock_contended_dropped()` | The concurrent ingress queue reports zero for mutex contention. |
 | `ingress_queue_full_dropped()` | Event submissions rejected because the ingress queue was full. |
 | `ingress_closed_rejected()` | Actual event submissions rejected after owner closure. |
-| `ingress_failed_rejected()` | Actual event submissions rejected because the collector failed, including a poisoned ingress lock. |
+| `ingress_failed_rejected()` | Event submissions rejected because the collector failed. |
 | `ingress_high_watermark()` | Largest observed ingress queue length since activation. It is neither current backlog nor a byte count and cannot exceed ingress capacity. |
 | `drop_summaries_lost()` | Best-effort loss summaries that could not be enqueued separately. Aggregate ingress counts still apply. |
 | `orphan_events()` | Non-begin events processed after their report was absent, for example after eviction. |
@@ -933,16 +1017,19 @@ Inactive collection and facts suppressed after a producer finished do not count
 as rejected event submissions. Counter reads and event draining are separate
 operations, so a snapshot is not an atomic census of all concurrent producers.
 
-`recent_drops()` provides additional best-effort evidence only for lock contention
-and full-queue loss. Each `QualityDropSummary` contains:
+The per-kind loss counters describe subsets of `ingress_dropped()`. Other event
+kinds, such as connection associations, also contribute to the total. Recovery
+counts measure reports and never reduce the event-loss counts. For example,
+one report can lose both Result and Finish, recover both facts, and still lack
+a queue interval. Use `recent_drops()` to inspect best-effort examples.
 
 | Getter | Source |
 | --- | --- |
 | `reference()` | The dropped event's opaque report reference. A dropped Begin can reference a report that was never retained. |
-| `event_kind()` | Safe classification: Begin, PhaseStarted, PhaseEnded, Milestone, Result, Association, Parent, Finish, or HttpVersion. |
+| `event_kind()` | Safe event classification, including Begin, PhaseStarted, PhaseEnded, Milestone, Result, Association, Parent, Finish and protocol-specific metadata. |
 | `phase_kind()` | Phase name when the dropped event describes a phase; otherwise `None`. |
 | `phase_instance_id()` | Per-report interval/milestone ID when applicable; use it with the reference. |
-| `reason()` | `LockContended` or `QueueFull`, never inferred from a network error. |
+| `reason()` | The ingress queue reports `QueueFull` when saturated. It does not emit `LockContended`. |
 | `event_offset()` | Original event timestamp in the collector epoch, not the time loss was detected or the snapshot was captured. |
 
 Pending and retained loss-summary queues each hold at most
@@ -952,12 +1039,11 @@ of snapshot filters and query window. Closed/failed submissions have counters
 only. These summaries never re-submit the original event and are not a complete
 loss ledger.
 
-Detected ingress loss conservatively marks open reports incomplete and emits an
-ingress Gap. Because producers and readers race, this conservative marking also
-covers begins in the next drained batch. A marked report need not have lost an
-event itself. A later summary can identify loss on an already-completed report,
-advance its revision, and mark it incomplete; it cannot replace its selected
-network outcome or invent a missing phase end.
+An ingress Gap describes collector-wide loss. The report's lifecycle state
+tracks loss for that reference, so an unrelated report in the same batch can
+still supply a complete latency sample. A late loss summary can advance the
+affected report's revision and mark its coverage incomplete. It cannot replace
+the selected network outcome or invent a missing phase end.
 
 ## Capability boundaries
 
@@ -1017,16 +1103,14 @@ The report JSON keys generally match stored field names rather than getter names
 | Finding `observed_duration()` | `duration` |
 | Capabilities `version()` | `version` |
 
-`schema_version` identifies report/snapshot export format; capability metadata
-has its own format discriminator. Inspect these fields without hardcoding a
-package release into your export pipeline. Safe enum values are serialized in
-snake case. Optional absent fields serialize as `null`; they do not become zero
-or empty strings. `Duration` serializes as an object containing integer `secs`
-and `nanos`, with nanoseconds representing the fractional part of a second.
+Use `schema_version` to identify the report or snapshot format. Capability
+metadata has its own `version` field. Enum values use snake case. A missing
+optional value serializes as `null`. `Duration` serializes as an object
+containing integer `secs` and `nanos`, with nanoseconds representing the
+fractional part of a second.
 Derived getters such as `result_duration()`, `active_phases()`, and
 `mixed_protocols()` do not create extra JSON fields; compute them from the
-serialized data if needed. Allow additional fields and handle unknown enum
-values according to your consumer's compatibility policy.
+serialized data if needed. Allow additional fields and handle unknown enum values.
 
 Snapshot metadata includes the scope, store revision, captured collector offset,
 effective query window, and owner state. A store revision can advance for
@@ -1063,10 +1147,10 @@ Tune against the actual workload:
 1. Start with Basic or a low operation detail rate; raise connection detail when
    investigating connection setup. Sampling reduces detail, not the number of
    basic report attempts.
-2. Poll or query often enough to drain expected event bursts. Queue fullness
-   suggests increasing ingress capacity or reader frequency; lock-contention
-   loss can instead indicate overlapping producers/readers. A larger queue does
-   not eliminate lock contention.
+2. Poll or query often enough to drain expected event bursts. If
+   `ingress_queue_full_dropped` increases, check the queue high-water mark,
+   reader frequency and detailed sampling rate. Increase capacity when the
+   workload requires longer bursts between reads.
 3. Size active capacity for simultaneous observed operations **and** connection
    attempts, including long streams. `active_capacity_skipped` identifies omitted
    probes; shortening stored retention alone does not release active producers.

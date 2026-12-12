@@ -1,6 +1,6 @@
 use crate::common::log::log_def::LogType;
 use crate::error::{ErrorKind, ErrorStage, NetError};
-use crate::module::ws_client::io_diagnostics::classify_io_error;
+use crate::module::ws_client::io_diagnostics::{classify_io_error, CloseInitiator};
 use crate::module::ws_client::io_event::IoEvent;
 use crate::module::ws_client::read::read_loop_context::ReadLoopContext;
 use crate::module::ws_client::session_runtime::SessionRuntime;
@@ -14,11 +14,6 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-
-/// Report the physical reader's terminal result through the bounded worker lane.
-async fn send_read_end(io_event_tx: &mpsc::Sender<IoEvent>, generation: u64, error: NetError) {
-    send_read_end_classified(io_event_tx, generation, error, IoEndKind::Other).await;
-}
 
 async fn send_read_end_classified(
     io_event_tx: &mpsc::Sender<IoEvent>,
@@ -52,19 +47,30 @@ async fn send_read_end_classified(
 
 /// Decode one physical connection, correlate responses before raw publication,
 /// and process protocol control frames independently of user consumption.
-pub(crate) async fn run_read_loop<S>(mut read: S, context: ReadLoopContext)
+pub(crate) async fn run_read_loop<S>(read: S, context: ReadLoopContext)
 where
     S: Stream<Item = Result<Message, WsError>> + Unpin + Send + 'static,
 {
+    if let Some((error, kind)) = read_messages(read, &context).await {
+        fail_read(&context, error, kind).await;
+    }
+}
+
+async fn read_messages<S>(mut read: S, context: &ReadLoopContext) -> Option<(NetError, IoEndKind)>
+where
+    S: Stream<Item = Result<Message, WsError>> + Unpin,
+{
     let ReadLoopContext {
         runtime,
-        peer_close,
+        handshake,
         control_tx,
-        io_event_tx,
         generation,
         cancel,
         heartbeat,
+        ..
     } = context;
+    let generation = *generation;
+    let closed = runtime.closed_token();
     let connection = ConnectionId::from_allocated(generation);
     let origin = IncomingOrigin::new(runtime.client_id, runtime.id, connection);
     crate::log_t!(LogType::WSC; "ws.read.run_read_loop", "arg_read_present|arg_context_generation|arg_context_session", true, generation, runtime.id.as_u64());
@@ -73,31 +79,38 @@ where
             biased;
             _ = cancel.cancelled() => {
                 crate::log_s!(LogType::WSC; "ws.read.run_read_loop", "state|generation", "read_cancelled", generation);
-                return;
+                return None;
             },
             next = read.next() => next,
         };
         let Some(next) = next else {
             crate::log_s!(LogType::WSC; "ws.read.run_read_loop", "state|generation", "stream_ended", generation);
-            fail_read(
-                &runtime,
-                &io_event_tx,
-                generation,
-                NetError::from(ErrorKind::Closed),
-                IoEndKind::UnexpectedEof,
-            )
-            .await;
-            return;
+            let kind = if handshake.peer.get().is_some() {
+                IoEndKind::PeerClose
+            } else {
+                IoEndKind::UnexpectedEof
+            };
+            return Some((NetError::from(ErrorKind::Closed), kind));
         };
         let message = match next {
             Ok(message) => message,
             Err(error) => {
                 crate::log_e!(LogType::WSC; "ws.read.run_read_loop", "generation|error", generation, crate::common::log::summary::error(&error));
                 let kind = classify_io_error(&error);
-                fail_read(&runtime, &io_event_tx, generation, error.into(), kind).await;
-                return;
+                // TLS can report an EOF without close_notify as UnexpectedEof.
+                // A WebSocket Close already decoded on this connection still
+                // completes the exchange. Keep pre-Close EOF and resets distinct.
+                if kind == IoEndKind::UnexpectedEof && handshake.peer.get().is_some() {
+                    return Some((NetError::from(ErrorKind::Closed), IoEndKind::PeerClose));
+                }
+                return Some((error.into(), kind));
             }
         };
+        // Session retirement closes the business subscriptions before the wire
+        // handshake. Keep reading control traffic even if messages are in flight.
+        if closed.is_cancelled() && !matches!(message, Message::Close(_)) {
+            continue;
+        }
         let received_at = SystemTime::now();
         crate::log_s!(LogType::WSC; "ws.read.run_read_loop", "state|generation|message_type|message_bytes", "message_received", generation, match &message { Message::Text(_) => "text", Message::Binary(_) => "binary", Message::Ping(_) => "ping", Message::Pong(_) => "pong", Message::Close(_) => "close", Message::Frame(_) => "frame" }, message.len());
         match message {
@@ -107,10 +120,9 @@ where
                     IncomingPayload::Message(crate::ws::Message::text(text.as_str())),
                     received_at,
                 );
-                if let Err(error) = route_and_publish(&runtime, incoming) {
+                if let Err(error) = route_and_publish(runtime, incoming) {
                     let kind = routing_end_kind(&error);
-                    fail_read(&runtime, &io_event_tx, generation, error, kind).await;
-                    return;
+                    return Some((error, kind));
                 }
             }
             Message::Binary(bytes) => {
@@ -119,23 +131,20 @@ where
                     IncomingPayload::Message(crate::ws::Message::binary(bytes)),
                     received_at,
                 );
-                if let Err(error) = route_and_publish(&runtime, incoming) {
+                if let Err(error) = route_and_publish(runtime, incoming) {
                     let kind = routing_end_kind(&error);
-                    fail_read(&runtime, &io_event_tx, generation, error, kind).await;
-                    return;
+                    return Some((error, kind));
                 }
             }
             Message::Ping(payload) => {
-                if let Err(error) = send_control(&control_tx, ControlMessage::FlushAutomatic) {
+                if let Err(error) = send_control(control_tx, ControlMessage::FlushAutomatic) {
                     crate::log_e!(LogType::WSC; "ws.read.run_read_loop", "stage|generation", "automatic_pong_control_failed", generation);
-                    fail_read(&runtime, &io_event_tx, generation, error, IoEndKind::Other).await;
-                    return;
+                    return Some((error, IoEndKind::Other));
                 }
                 let incoming =
                     IncomingMessage::new(origin, IncomingPayload::Ping(payload), received_at);
                 if let Err(error) = runtime.messages.publish(incoming) {
-                    fail_read(&runtime, &io_event_tx, generation, error, IoEndKind::Other).await;
-                    return;
+                    return Some((error, IoEndKind::Other));
                 }
             }
             Message::Pong(payload) => {
@@ -144,8 +153,7 @@ where
                 let incoming =
                     IncomingMessage::new(origin, IncomingPayload::Pong(payload), received_at);
                 if let Err(error) = runtime.messages.publish(incoming) {
-                    fail_read(&runtime, &io_event_tx, generation, error, IoEndKind::Other).await;
-                    return;
+                    return Some((error, IoEndKind::Other));
                 }
             }
             Message::Close(frame) => {
@@ -153,17 +161,26 @@ where
                     Ok(close) => close,
                     Err(error) => {
                         let kind = routing_end_kind(&error);
-                        fail_read(&runtime, &io_event_tx, generation, error, kind).await;
-                        return;
+                        return Some((error, kind));
                     }
                 };
                 // Keep the first decoded close even if a later reply write fails.
-                let _ = peer_close.set(close.clone());
+                let _ = handshake.peer.set(close.clone());
+                if handshake.initiator.get_or_init(|| CloseInitiator::Peer)
+                    == &CloseInitiator::Local
+                {
+                    // The worker owns this handshake. Wait for its write to
+                    // finish, then drive the TCP close without requesting a
+                    // second WebSocket Close from the retired writer.
+                    tokio::select! {
+                        _ = cancel.cancelled() => return None,
+                        _ = handshake.local_flushed.cancelled() => continue,
+                    }
+                }
                 let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-                if let Err(error) = send_control(&control_tx, ControlMessage::PeerClose(done_tx)) {
+                if let Err(error) = send_control(control_tx, ControlMessage::PeerClose(done_tx)) {
                     crate::log_e!(LogType::WSC; "ws.read.run_read_loop", "stage|generation", "peer_close_control_failed", generation);
-                    fail_read(&runtime, &io_event_tx, generation, error, IoEndKind::Other).await;
-                    return;
+                    return Some((error, IoEndKind::Other));
                 }
                 // Observation never delays the automatic close reply. Retain
                 // any observation error until the writer has finished flushing.
@@ -175,7 +192,7 @@ where
                 let reply = tokio::select! {
                     _ = cancel.cancelled() => {
                         crate::log_s!(LogType::WSC; "ws.read.run_read_loop", "state|generation", "read_cancelled", generation);
-                        return;
+                        return None;
                     },
                     result = done_rx => result,
                 };
@@ -183,33 +200,19 @@ where
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         let kind = error.context().io_end.map_or(IoEndKind::Other, |kind| kind);
-                        fail_read(&runtime, &io_event_tx, generation, error, kind).await;
-                        return;
+                        return Some((error, kind));
                     }
                     Err(error) => {
-                        fail_read(
-                            &runtime,
-                            &io_event_tx,
-                            generation,
+                        return Some((
                             NetError::with_source(ErrorKind::Closed, error),
                             IoEndKind::Other,
-                        )
-                        .await;
-                        return;
+                        ));
                     }
                 }
                 let error = observation
                     .err()
                     .map_or_else(|| NetError::from(ErrorKind::Closed), |error| error);
-                fail_read(
-                    &runtime,
-                    &io_event_tx,
-                    generation,
-                    error,
-                    IoEndKind::PeerClose,
-                )
-                .await;
-                return;
+                return Some((error, IoEndKind::PeerClose));
             }
             Message::Frame(_) => {
                 crate::log_s!(LogType::WSC; "ws.read.run_read_loop", "state|generation", "raw_frame_ignored", generation);
@@ -299,13 +302,10 @@ fn routing_end_kind(error: &NetError) -> IoEndKind {
     }
 }
 
-async fn fail_read(
-    runtime: &Arc<SessionRuntime>,
-    events: &mpsc::Sender<IoEvent>,
-    generation: u64,
-    error: NetError,
-    kind: IoEndKind,
-) {
+async fn fail_read(read: &ReadLoopContext, error: NetError, kind: IoEndKind) {
+    let runtime = &read.runtime;
+    let generation = read.generation;
+    let events = &read.io_event_tx;
     let connection = ConnectionId::from_allocated(generation);
     let mut context = error.context().clone();
     context.client_id = Some(runtime.client_id);
@@ -316,13 +316,16 @@ async fn fail_read(
         context.stage = Some(ErrorStage::Receive);
     }
     let error = error.with_context(context);
+    // Publish independently of the worker event lane: its receiver may be
+    // inside the very handshake waiting for this physical reader.
+    read.handshake.finish_read(&error, kind);
     if let Err(cleanup) = runtime.connection_ended(connection, error.clone()) {
         crate::log_e!(LogType::WSC; "ws.read.fail_read", "stage|arg_runtime_session|arg_events_present|generation|error_kind|error_stage|kind|cleanup_kind", "pending_connection_cleanup_failed", runtime.id.as_u64(), true, generation, format!("{:?}", error.kind()), format!("{:?}", error.context().stage), format!("{kind:?}"), format!("{:?}", cleanup.kind()));
     }
-    if kind == IoEndKind::Other {
-        send_read_end(events, generation, error).await;
-    } else {
-        send_read_end_classified(events, generation, error, kind).await;
+    tokio::select! {
+        biased;
+        _ = send_read_end_classified(events, generation, error, kind) => {}
+        _ = read.cancel.cancelled() => {}
     }
 }
 
@@ -475,7 +478,7 @@ mod tests {
             read,
             ReadLoopContext {
                 runtime,
-                peer_close: Arc::new(Default::default()),
+                handshake: Arc::new(Default::default()),
                 control_tx: controls,
                 io_event_tx: events,
                 generation: 1,
@@ -514,7 +517,7 @@ mod tests {
             stream::iter([Ok(Message::Ping(crate::Bytes::new()))]),
             ReadLoopContext {
                 runtime,
-                peer_close: Arc::new(Default::default()),
+                handshake: Arc::new(Default::default()),
                 control_tx: controls,
                 io_event_tx: events,
                 generation: 1,

@@ -1,25 +1,21 @@
 # TLS providers
 
-open-net uses rustls for the TLS protocol in both HTTPS and WSS. Its
-`CryptoProvider` supplies cryptographic algorithms, random generation, signature
-verification and private-key loading. Replacing that provider changes the
-cryptographic implementation; it does not replace rustls's TLS handshake,
-certificate-validation policy or HTTP/WebSocket transport.
+For HTTPS, WSS and TCP over TLS, the application selects an `open_net::tls::CryptoProvider`.
+The provider supplies cryptographic algorithms, random number generation,
+signature verification and private-key loading. open-net manages the TLS
+handshake, certificate validation policy and transport configuration.
 
-## Cargo features and provider setup
+## Features and provider setup
 
 The default feature is `ws-client`, which also enables `net-status`.
 An HTTP-only consumer can use `default-features = false, features =
-["http-client"]`. Both transport features compile rustls without selecting a
-cryptographic provider. open-net has no built-in provider, provider feature or
-automatic fallback. Network observation alone (`net-status`) does not need one.
+["http-client"]`. Neither feature selects a cryptographic provider or enables
+an automatic fallback. Network observation alone (`net-status`) needs no provider.
 
-Before creating HTTP or WebSocket clients, choose a provider compatible with
-the rustls dependency in the [crate manifest](../Cargo.toml). Add it as an
-application dependency, then pass it in each TLS configuration or install it
-once in the host process. Without a provider, default constructors return a structured
-configuration error, including clients intended for plain HTTP or WS, because
-their connectors are prepared for HTTPS/WSS at creation.
+Choose a provider that produces the `open_net::tls::CryptoProvider` type.
+Add it as an application dependency. Pass it in each TLS configuration or
+install it once in the host process. HTTP and WebSocket clients prepare TLS
+connectors at creation, even for an initial plain HTTP or WS connection.
 
 When `ws-client` is enabled, `OpenNet::new` and `OpenNet::new_with_config` compile
 the engine's default WebSocket connector immediately. They therefore require a
@@ -28,44 +24,33 @@ create only HTTP or network-observation clients. Use
 `OpenNet::new_with_network_config` with an explicit `TlsConfig` provider, install
 the host's process provider first, or disable `ws-client` if it is not needed.
 
-The examples below use `rustls-openssl` as one third-party provider that
-does not require AWS-LC or ring. This is an example application dependency,
-not an open-net production dependency or a required provider. Its `tls12` feature enables
-TLS 1.2; disabling its default features omits the `prefer-post-quantum`
-preference. Algorithm availability still depends on the linked OpenSSL version
-and configuration; omitting that preference does not prohibit post-quantum groups.
+For [TCP over TLS](tcp/tls.md), enable `tcp-client-tls`. Supplying an explicit
+`TlsConfig` validates it at client registration. With no explicit policy,
+the first TLS dial prepares the default connector. A plain TCP endpoint
+always connects without TLS.
 
-## Build requirements for the OpenSSL example
+## Build requirements
 
-The example dependency uses installed OpenSSL libraries and development
-headers. On macOS, `openssl-sys` can discover Homebrew installations; on Ubuntu,
-install `pkg-config` and `libssl-dev`; on Windows, use a matching vcpkg OpenSSL
-installation or supply `OPENSSL_DIR`. The library directory, headers and compiler
-must match the Rust target architecture. See the upstream
-[OpenSSL build instructions](https://docs.rs/openssl/latest/openssl/#building)
-for discovery and cross-compilation environment variables.
+The [per-client example](#select-a-provider-per-client) uses an application
+dependency with TLS 1.2 support. Install the provider's native libraries and
+development headers for the target architecture. When cross-compiling,
+point the build tools at the target libraries and headers.
 
-Add `"vendored"` to the application's `rustls-openssl` dependency features to
-compile and statically link the bundled OpenSSL source. This requires a C
-compiler, Perl and make, with the corresponding build
-tools on Windows. It increases native compilation work and avoids requiring a
-separately installed OpenSSL for the build unless `OPENSSL_NO_VENDOR` overrides
-that choice. Provider selection does not change open-net's built-in WebPKI trust
-roots into the operating system or OpenSSL trust store.
+The example provider can also build its bundled native library from source.
+This requires the provider's build tools and a compatible C compiler. Check
+which algorithms the selected build supports. Provider selection leaves
+open-net's built-in trust roots in place.
 
 ## Provider precedence and lifetime
 
-HTTP and WebSocket use the same order:
+Clients check for a provider in this order.
 
 1. The provider passed to the client's `with_crypto_provider`.
-2. A process-wide rustls provider already installed by the host application.
+2. The process-wide provider installed by the host application.
 
-open-net never calls `install_default()` on the application's behalf. If none of
-these choices is available, client creation returns `NetError` with kind
-`InvalidConfig` and configuration field `tls.provider`. It does not panic or
-silently enable AWS-LC or ring. A client compiles its TLS configuration at
-creation, even when its first connection uses plain HTTP or WS; configure the
-provider before creating that client.
+open-net leaves process-wide installation to the host. If neither provider is
+available, preparing a connector returns `NetError` with kind `InvalidConfig` and
+configuration field `tls.provider`.
 
 `TlsConfig::crypto_provider()` and `HttpTlsConfig::crypto_provider()` return
 `Option<&Arc<open_net::tls::CryptoProvider>>` for the explicitly configured
@@ -81,8 +66,8 @@ WebSocket engine policy does not implicitly configure HTTP clients.
 
 `ProxyConfig::https_connect(url, auth, proxy_tls)` establishes TLS to the proxy
 before sending HTTP/1.1 CONNECT. A `wss://` target then establishes a second TLS
-session inside that tunnel. `NetworkConfig::with_tls(target_tls)` continues to
-configure only the target session.
+session inside that tunnel. `NetworkConfig::with_tls(target_tls)` configures
+only the target session.
 
 These are separate `TlsConfig` values. Each independently selects its explicit
 provider, or the host's process provider when no explicit provider is supplied.
@@ -90,7 +75,7 @@ Proxy roots, target roots and client identities are not copied between them.
 Sharing an `Arc<CryptoProvider>` explicitly is supported; it does not share roots
 or client identities. A proxy-specific configuration error is reported under
 `proxy.tls.*` during network configuration validation or connector creation.
-The reusable PEM setters still report `tls.*` while parsing their inputs, before
+The PEM setters report `tls.*` while parsing their inputs, before
 the resulting `TlsConfig` is assigned to either role.
 
 Certificate verification uses the proxy URL's host for the outer session and
@@ -105,14 +90,12 @@ An HTTPS proxy protects CONNECT, including its destination and Basic
 credentials, on the client-to-proxy connection. For `ws://`, application traffic
 after the proxy remains unencrypted. For `wss://`, the inner TLS session protects
 application traffic to the target. The proxy still knows the CONNECT destination.
-See [WebSocket proxy migration](ws_proxy_migration.md) for complete setup examples,
-the default refusal of Basic authentication over HTTP proxies, and explicit
-plaintext exceptions.
+See [WebSocket proxy authentication](websocket/proxy.md) for setup examples,
+the policy for Basic authentication over HTTP and explicit plaintext exceptions.
 
 ## Select a provider per client
 
-This example supplies a third-party provider directly. Use these dependency
-settings:
+Install the following dependencies to pass a provider directly to each client.
 
 ```sh
 cargo add open-net --no-default-features --features ws-client,http-client
@@ -120,9 +103,8 @@ cargo add rustls-openssl --no-default-features --features tls12
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-Copy this complete
-program to `src/main.rs` and run `cargo run`. It creates both clients and shuts
-them down without contacting a server:
+Copy this program to `src/main.rs` and run `cargo run`. It creates both
+clients and shuts them down without contacting a server.
 
 ```rust
 use open_net::api::http::{HttpClient, HttpClientConfig, HttpTlsConfig};
@@ -135,15 +117,13 @@ use std::sync::Arc;
 async fn main() -> Result<(), NetError> {
     let provider: Arc<CryptoProvider> = Arc::new(rustls_openssl::default_provider());
     let ws_tls = TlsConfig::default().with_crypto_provider(Arc::clone(&provider));
-    assert!(Arc::ptr_eq(ws_tls.crypto_provider().unwrap(), &provider));
     let network = NetworkConfig::default().with_tls(ws_tls);
     network.validate()?;
     let engine = OpenNet::new_with_network_config(network)?;
     let websocket = engine.create_ws_client("provider-websocket").await?;
     websocket.shutdown().await?;
 
-    let http_tls = HttpTlsConfig::default().with_crypto_provider(Arc::clone(&provider));
-    assert!(Arc::ptr_eq(http_tls.crypto_provider().unwrap(), &provider));
+    let http_tls = HttpTlsConfig::default().with_crypto_provider(provider);
     let config = HttpClientConfig::new("https://example.com/")?.with_tls(http_tls);
     let http = HttpClient::new(config, "provider-http")?;
     http.shutdown().await?;
@@ -152,23 +132,19 @@ async fn main() -> Result<(), NetError> {
 }
 ```
 
-Another provider can replace `rustls_openssl::default_provider()` if it produces
-the `open_net::tls::CryptoProvider` type. Check its supported platforms,
-algorithms, private-key formats, TLS versions and production-use guidance.
-Passing a provider is an explicit choice; open-net does not silently supplement
-unsupported algorithms using a different cryptographic library. Keep rustls's
-default features disabled in any direct rustls dependency as well.
+When choosing a provider, check its supported platforms, algorithms,
+private-key formats and TLS versions. An unsupported algorithm fails with the
+selected provider. The client does not switch providers automatically.
 
 ## Install a provider in the host application
 
-An application that owns process-wide selection can instead call its provider's
-`install_default()` before creating clients. That is a one-time process decision;
-per-client configuration avoids depending on its installation order and remains
-higher priority. Libraries should leave this decision to their host.
+A host application can install a default provider once before creating clients.
+An explicit per-client provider takes precedence. Libraries should leave
+process-wide selection to their host.
 
-With the same consumer dependencies above, this complete alternative program
-installs the application provider, creates an HTTP client and shuts it down
-without contacting a server:
+This program uses the same dependencies as the per-client example. It installs
+the process provider, creates an HTTP client and shuts it down without
+contacting a server.
 
 ```rust
 use open_net::api::http::{HttpClient, HttpClientConfig};
@@ -179,7 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .install_default()
         .map_err(|_| std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            "the application's rustls provider was already installed",
+            "a process-wide TLS provider was already installed",
         ))?;
     let client = HttpClient::new(
         HttpClientConfig::new("https://example.com/")?,
@@ -190,9 +166,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 ```
 
-Do not discard an installation error if the application requires a particular
-provider: another component may already have chosen a different one. Explicit
-per-client injection remains available without changing the process default.
+Handle installation errors. Another component may already have chosen a
+different provider. You can specify a provider per client without changing
+the process default.
 
 ## Client identities and validation timing
 
@@ -202,26 +178,24 @@ parsing and retain the decoded certificate chain and unencrypted PKCS#8 key.
 Each input is at most 1 MiB, with 1–128 certificate blocks and exactly one
 `PRIVATE KEY` block. These APIs do not load keys using a fixed provider.
 
-Provider-specific private-key loading and certificate/key matching happen with
-the final selected provider: during `NetworkConfig::validate()` and WebSocket
-connector creation, or during HTTP connector creation by `HttpClient::new` or
-the engine's HTTP factory. `HttpClientConfig::validate()` alone does not compile
-the HTTP TLS connector. Setters can therefore succeed before an unsupported key
-or mismatched identity is rejected. Selecting the provider before or after
+The selected provider loads the private key and verifies that it matches
+the certificate. WebSocket performs these checks during `NetworkConfig::validate()`
+and connector creation. HTTP performs them during connector creation by
+`HttpClient::new` or the engine's HTTP factory. `HttpClientConfig::validate()`
+alone does not compile the HTTP TLS connector. Setters can succeed before
+an unsupported key or mismatched identity is rejected. Selecting the provider before or after
 setting the identity has the same effect. Private key material stays redacted
 from configuration `Debug` output.
 
 ## Verify the final dependency graph
 
-open-net's rustls dependency does not enable AWS-LC or ring. The OpenSSL provider
-does not require either one. Cargo features are additive across the full
-application: another dependency can still enable rustls's `aws_lc_rs` or `ring`
-features or depend on those libraries directly. Inspect the consuming
-application, with its intended features and target:
+Features combine across the application's dependency graph. A dependency
+can enable additional cryptographic implementations. Inspect the graph
+for the application's intended features and target.
 
 ```sh
 cargo tree --edges normal,build
-cargo tree --edges features --invert rustls
+cargo tree --edges features
 ```
 
 An entry in `Cargo.lock` alone does not prove that a library is part of a given

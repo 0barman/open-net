@@ -18,7 +18,7 @@ Choose the observation contract your application needs:
 | Display the latest state | `snapshot()` reads cached state; `subscribe()` and `on_change()` deliver state updates and can coalesce intermediate changes. |
 | Handle each committed reachability transition | `subscribe_events()` and `on_event()` preserve a bounded ordered prefix. Overflow ends that raw subscription; register again to obtain a new baseline. |
 | Continue observing after event-queue overflow | [`on_recoverable_event()`](#netstatusclienton_recoverable_event) automatically installs a new baseline under the same subscription ID and reports `Reconciled`; missed events are not replayed. |
-| Request a fresh Windows observation | `refresh_reachability()` samples reachability while the calling view is `Running`. IP-stack capability remains the current shared netwatch value. No network name is collected. |
+| Request a fresh Windows observation | `refresh_reachability()` samples reachability while the calling view is `Running`. IP-stack capability comes from the shared background monitor. The query collects no network name. |
 | Query from an existing synchronous interface | `refresh_reachability_blocking()` exposes the same reachability results and budgets while blocking the calling thread. |
 | Explicitly observe Windows network names | [`observe_network_names()`](#netstatusclientobserve_network_names) creates a separate owned observer. It does not start connectivity monitoring or put names in ordinary snapshots. |
 | Inspect local LAN IPv4 addresses | [`query_lan_ipv4()`](#netstatusclientquery_lan_ipv4) makes a fresh synchronous OS query, including while monitoring is stopped. It returns candidates and an optional recommendation without changing network observations. |
@@ -42,7 +42,10 @@ Every Rust block below is a separate complete `src/main.rs`. Copy one block at a
 
 `net-status` enables monitoring and LAN discovery. The default `ws-client` feature also enables `net-status`; `default-features = false` avoids opting into WebSocket through this dependency declaration. Cargo features are additive across dependencies: another dependency can still enable `ws-client`.
 
-In the examples, `async fn` defines work that can suspend; `.await` waits without blocking the executor's worker thread. `#[tokio::main]` supplies an executor for the application. The library also manages its own workers. `?` returns an error to the caller rather than continuing with an invalid result. `open_net::Result<T>` means `Result<T, NetError>`.
+In the examples, `async fn` defines work that can suspend. Use `.await` to wait
+without blocking a worker thread. The entry point sets up the application
+runtime. The library manages its own workers. The `?` operator propagates an
+error to the caller. `open_net::Result<T>` means `Result<T, NetError>`.
 
 A Rust value owns its resources until it is moved or dropped. `client.clone()` creates another handle to the **same named view**; it does not create independent monitoring. A returned subscription must stay alive for observation to continue. Keep the engine alive while using its clients; dropping `OpenNet` closes their observations.
 
@@ -186,20 +189,18 @@ Not applicable.
 | Configuration API | Default and accepted values |
 | --- | --- |
 | `OpenNetConfig::default() -> OpenNetConfig` | Runtime worker count is unspecified; queue capacities are 128. |
-| `with_runtime_worker_threads(self, threads: usize) -> Self` | Explicit count must be 1 through 256. If omitted, Tokio defaults, including its worker-count environment setting, apply. This does not cap every I/O, callback, or blocking thread. |
-| `with_async_queue_capacity(self, capacity: usize) -> Self` | 1 through `tokio::sync::Semaphore::MAX_PERMITS`; counts pending tasks, not bytes. |
-| `with_sync_queue_capacity(self, capacity: usize) -> Self` | Same range; the queue is still asynchronous internally, while callers wait for a result. |
+| `with_runtime_worker_threads(self, threads: usize) -> Self` | Accepts 1 through 256. If omitted, the runtime uses its defaults, including the worker-count environment setting. This count applies to management workers only. |
+| `with_async_queue_capacity(self, capacity: usize) -> Self` | Accepts 1 through `usize::MAX >> 3` pending tasks. |
+| `with_sync_queue_capacity(self, capacity: usize) -> Self` | Accepts the same range. Callers wait for a result from the asynchronous queue. |
 | `runtime_worker_threads(&self) -> Option<usize>` | Explicit count, or `None` for the runtime default. |
 | `async_queue_capacity(&self) -> usize` | Configured async capacity. |
 | `sync_queue_capacity(&self) -> usize` | Configured sync capacity. |
 | `validate(&self) -> Result<(), NetError>` | `Ok(())` for valid settings; `InvalidConfig` otherwise. |
 
-The two remaining inherent methods, `with_network_config(self, config:
-NetworkConfig) -> Self` and `network_config(&self) -> &NetworkConfig`, require
-`ws-client`. They set or borrow the default WebSocket network policy and do not
-configure this monitor or HTTP clients. They are outside this NetStatus guide
-and are unavailable under its minimal dependency declaration. See the
-[WebSocket guide](../websocket/README.md) for transport configuration.
+The methods `with_network_config(self, config: NetworkConfig) -> Self` and
+`network_config(&self) -> &NetworkConfig` require `ws-client`. They set or
+borrow the default WebSocket network policy and have no effect on network
+monitoring or HTTP clients. See the [WebSocket guide](../websocket/README.md).
 
 ### Example
 
@@ -438,8 +439,8 @@ fields. Unknown values are `null`; an error unrelated to monitoring returns
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | Existing `ErrorKind` enum name, such as `Io`, `TimedOut`, or `RuntimeUnavailable`. |
-| `stage` | Existing `ErrorStage` enum name, normally `NetworkMonitor`. |
+| `kind` | `ErrorKind` variant, such as `Io`, `TimedOut`, or `RuntimeUnavailable`. |
+| `stage` | `ErrorStage` variant, normally `NetworkMonitor`. |
 | `phase` | The SDK step associated with the failure, or last observed progress at a timeout. |
 | `elapsed_ms` | Measured elapsed time for the observed operation, when available. This is not an isolated duration for the reported phase. |
 | `timeout_ms` | Remaining deadline budget when the observed operation's timing began, when available; this may be shorter than the caller's configured timeout. |
@@ -448,7 +449,7 @@ fields. Unknown values are `null`; an error unrelated to monitoring returns
 | `os_error_code` | A raw OS error code from an original `std::io::Error` in the bounded source chain, when available. This is a separate namespace from HRESULT. |
 
 Phases cover monitor task submission and thread creation, runtime construction,
-netwatch creation, sampling worker creation, sample admission and queueing,
+interface detector creation, sampling worker creation, sample admission and queueing,
 native sampling, result receipt, observation commit, and early monitor exit.
 On Windows, the native sampling phase also distinguishes COM initialization,
 NLM creation, and connectivity retrieval. A timeout records the last observed
@@ -465,18 +466,16 @@ details are absent for other failures, including explicit network-name queries.
 
 The JSON payload does not format arbitrary `source` messages or include network
 names, machine names, or application metadata. The original `source` remains
-available to the caller. Windows native sampling failures retain `ErrorKind::Io`
-and their existing error string; a failed sample remains an error. A successful
-offline sample still allows startup with `Unavailable`. These diagnostic fields
-do not change startup, retry, offline-state, or macOS sampling behavior.
+available to the caller. Windows native sampling failures report `ErrorKind::Io`.
+A successful offline sample allows startup with `Unavailable`.
 
 Applications using the library logger can register an
 `OpenNetLogger::register_log_listener` or `register_shared_log_listener` before
 starting the monitor, include `LogType::Engine` and `LogLevel::Error`, and retain
-the returned subscription. The terminal errors returned by `start()` and
-`refresh_reachability()` emit the `net_status.error` tag. The deprecated refresh
-aliases and blocking refresh methods use the same refresh boundary, with one
-terminal event per returned error. The `LogInfo.content` JSON has this shape:
+the returned subscription. For each error returned by `start()` or a refresh
+method, the logger emits one terminal event with the `net_status.error` tag.
+The following example shows the `LogInfo.content` JSON for an error during
+startup.
 
 ```json
 {
@@ -496,10 +495,10 @@ terminal event per returned error. The `LogInfo.content` JSON has this shape:
 
 `boundary` is `start` or `refresh_reachability`. For lifecycle errors without
 monitor evidence, such as a closed view, `diagnostics` contains only `kind` and
-`stage`; it does not invent a phase. Periodic sampler failures keep their
-existing bounded logs rather than emitting a terminal event on every poll.
-Without an interested listener, the SDK skips constructing this event. Logging
-does not write to stdout or disk and does not send to Sentry automatically.
+`stage`. Periodic sampler failures use bounded logging to avoid a terminal event
+on every poll. Without an interested listener, the SDK skips constructing this
+event. Logging does not automatically send records to stdout, disk or an
+external service.
 Listener queues are bounded and dropping the subscription can discard pending
 records, so collecting the returned error directly is the reliable application
 boundary. Choose one primary reporting path or deduplicate if collecting both.
@@ -844,11 +843,11 @@ again and using the new baseline; the missing interval cannot be replayed.
 | --- | --- | --- |
 | `options` | `NetworkEventOptions` | Per-subscriber item and accounted-byte limits. Defaults are `capacity: 256` and `max_bytes: 256 * 1024`. Initial and lifecycle events use capacity. |
 
-Both limits must be positive and within supported semaphore limits; `max_bytes`
-is also limited to `u32::MAX`. Accounted bytes include the event value and owned
-compatibility string storage, if present in a caller-created value; SDK-produced
-connectivity events contain no network names. This is not a bound on total process memory. An individual
-event must fit, including the initial baseline.
+Both limits must be positive and within the supported semaphore range.
+`max_bytes` is also limited to `u32::MAX`. Accounting includes the event value and
+any string storage owned by a caller-created snapshot. Connectivity events
+from open-net carry no network names. Each event must fit the limits, including
+the initial baseline. The limits apply only to the receiver queue.
 
 ### Callback parameters
 
@@ -1158,38 +1157,31 @@ async fn main() -> Result<()> {
 }
 ```
 
-### Manual hardware acceptance on Windows
+### Checking interface events on Windows
 
-The two ignored tests in `open-net-demo` need an operator and physical network
-adapters. They observe the public SDK APIs for up to three minutes and print
-`READY` when the operator can act. Run them from the repository root on the
-Windows computer. Use `Get-NetAdapter -Physical | Format-Table Name,InterfaceGuid,Status`
-to find the Wi-Fi and Ethernet GUIDs.
+Identify the physical Wi-Fi and Ethernet adapters in a Windows terminal.
 
 ```powershell
-$env:OPEN_NET_TEST_WIFI_GUID = '<physical Wi-Fi GUID>'
-cargo test --manifest-path open-net-demo/Cargo.toml --test net_status_interface_events hardware::wifi_disconnect_then_reconnect -- --ignored --exact --nocapture
+Get-NetAdapter -Physical | Format-Table Name,InterfaceGuid,Status
 ```
 
-Start connected to Wi-Fi. After `READY`, briefly disconnect that interface and
-reconnect it. The test checks the same interface GUID, Windows event IDs 8003
-then 8001, the native timestamps and the SDK delivery order.
+Start the interface subscription and wait for the relevant `SourceReady`
+events. Check each source separately.
 
-```powershell
-$env:OPEN_NET_TEST_ETHERNET_GUID = '<physical Ethernet GUID>'
-$env:OPEN_NET_TEST_ROUTE_FAMILY = '4'
-cargo test --manifest-path open-net-demo/Cargo.toml --test net_status_interface_events hardware::wifi_to_ethernet_remains_available -- --ignored --exact --nocapture
-```
+- **Wi-Fi reconnect.** Disconnect and reconnect the same Wi-Fi interface.
+  Look for event ID 8003 followed by 8001 for its GUID. Compare the native
+  timestamps, where present, with the delivery sequence.
+- **Default route change.** Begin with Wi-Fi as the unique preferred default
+  for the address family you want to observe. Switch the default to Ethernet
+  while keeping Internet access available. Check `DefaultRouteChanged` for
+  both GUIDs. If the route disappears or ties during the switch, look for a
+  later `DefaultRouteObserved` with Ethernet as the unique default. Check IPv4
+  and IPv6 separately when both are available.
 
-Start with Wi-Fi as the unique preferred default for the selected family. After
-`READY`, make the selected Ethernet adapter the preferred default while keeping
-Internet connectivity available. The test checks both ends of that switch,
-every committed reachability observation over the handoff and a fresh Windows
-reachability sample at the end. It begins monitoring the handoff once the SDK
-reports `Running` and `Available`. It records a direct switch or, if the default
-temporarily disappears or ties, the subsequent unique Ethernet baseline.
-Use `6` to repeat on a network with IPv6
-Internet access through both adapters. Both tests fail on reported evidence gaps.
+To track connectivity during a route change, start the named view and wait
+for `Running` and `Available`. Observe reachability through `subscribe_events()`
+during the switch and call `refresh_reachability()` afterward. A `SourceGap`
+or queue overflow means part of the transition may be missing.
 
 ## NetStatusClient::on_event()
 
@@ -1277,7 +1269,9 @@ async fn main() -> Result<()> {
 
 ## NetStatusClient::refresh()
 
-Deprecated compatibility alias for [`refresh_reachability()`](#netstatusclientrefresh_reachability). It now samples and commits Windows reachability only. It never queries a network name. Use [`observe_network_names()`](#netstatusclientobserve_network_names) when the application explicitly needs names. See the [migration guide](network_name_migration.md) for the behavior change. `snapshot()` remains a cheap cache read.
+This deprecated alias of [`refresh_reachability()`](#netstatusclientrefresh_reachability)
+samples and commits Windows reachability. Use `snapshot()` for a cached read.
+To obtain a network name, create a [separate observer](network_names.md).
 
 ### Required features
 
@@ -1293,7 +1287,11 @@ pub async fn refresh(&self, timeout: Duration) -> Result<NetworkRefreshResult>
 
 ### Steps
 
-Start the named client and check its `Running` state. Await `refresh_reachability()` with a positive timeout, inspect the sampling result, and handle errors independently from network unavailability. Its bounded worker never runs network-name queries. The compatibility `snapshot.network_name` field is `None`, `network_name_source` is `NotCollected`, and `network_name_diagnostics` is empty, even while a separate name observer is active.
+Start the named client and check that it is `Running`. Await the query with a
+positive timeout. Handle sampling errors separately from a successful
+`Unavailable` result. Even when a name observer is active, `snapshot.network_name`
+is `None`, `network_name_source` is `NotCollected` and `network_name_diagnostics`
+is empty.
 
 ### Parameters
 
@@ -1334,21 +1332,23 @@ capacity and does not consume these manual-query slots.
 
 Every accepted refresh samples Windows Network List Manager reachability only. A query failure is not a disconnection and does not clear the last valid state or manufacture an `Unavailable` event.
 
-The query and cached IP-stack evidence form a sampling window, not an atomic operating
-system snapshot. `ip_stack_source` is `BackgroundObservation`: `ip_stack` remains
-the latest background netwatch capability and is not freshly measured by this
-operation. A successful result with unchanged values has a new `sample_id` and
-sampling window, while `snapshot.revision` and `snapshot.observed_at` can remain
-unchanged. Do not infer request freshness from the snapshot revision alone.
+Reachability and IP-stack data may reflect different times. The query uses
+the latest IP-stack capability from the background monitor and reports
+`ip_stack_source = BackgroundObservation`. A successful result with unchanged
+values has a new `sample_id` and sampling window, while `snapshot.revision`
+and `snapshot.observed_at` can remain unchanged. Do not infer request freshness
+from the snapshot revision alone.
 `sampled_reachability` is the result of this query's own NLM call. A newer committed reachability sample supersedes an older query with `Cancelled`. Name observations have a separate lifecycle and never participate in this commit path.
 
 The active query and background monitor share one ordered commit path. Active
 views observe the same new source facts, using their own local revisions;
 stopped views stay stopped. Dropping a pending refresh invalidates its
 uncommitted result. Deadline expiry, stop/restart, shutdown, and engine closure
-also prevent late results from committing. A blocking COM query cannot be
-forcibly interrupted: it runs on a dedicated worker rather than blocking a Tokio
-worker, may finish later, and its expired result is rejected. Native calls release resources after they return; cancellation prevents late publication but cannot forcibly interrupt COM. Engine shutdown waits for registered worker retirement. Reachability refresh does not launch `netsh`.
+also prevent late results from committing. A blocking COM query runs on a
+dedicated worker. Cancellation cannot interrupt a call already in progress.
+Native resources are released when the call returns, and the engine waits for
+registered workers during shutdown. Reachability refresh does not launch a
+subprocess.
 
 The timeout is a validity budget for admission, sampling, and commit, not a hard
 wall-clock return deadline. Expired work cannot commit a late result, but lock
@@ -1358,14 +1358,14 @@ a query failure.
 
 ### Example
 
-The runnable [network_refresh example](../../examples/network_refresh.rs) also
-prints the sampling window, sampled and merged reachability, and cached-IP provenance. Pass `--blocking` to use the synchronous API. Both modes omit network names; the old `--reachability-only` argument is unnecessary. From the matching library source directory containing its `Cargo.toml`:
+The [network_refresh example](../../examples/network_refresh.rs) prints the
+sampling window, sampled and merged reachability, and the source of the cached
+IP-stack value. Pass `--blocking` for the synchronous query. Both modes omit
+network names. Run these commands from the open-net crate directory.
 
 ```bash
-cargo run --manifest-path Cargo.toml --no-default-features --features net-status --example network_events
 cargo run --manifest-path Cargo.toml --no-default-features --features net-status --example network_refresh
 cargo run --manifest-path Cargo.toml --no-default-features --features net-status --example network_refresh -- --blocking
-cargo run --manifest-path Cargo.toml --no-default-features --features net-status --example network_refresh -- --blocking --reachability-only
 ```
 
 ```rust
@@ -1432,8 +1432,9 @@ for their callbacks to complete.
 ### Return values
 
 `Ok(NetworkRefreshResult)` includes the fresh `sampled_reachability` and merged
-`snapshot`. The compatibility network-name field is `None`, its source is `NotCollected`, and its diagnostics are empty. The IP stack retains `BackgroundObservation` provenance. `Err(NetError)` reports this
-query's failure without substituting cached success.
+`snapshot`. The network-name field is `None`, its source is `NotCollected` and its
+diagnostics are empty. IP-stack data comes from `BackgroundObservation`. A
+failed query returns `Err(NetError)` even when cached data is available.
 
 ### Errors and behavior
 
@@ -1451,7 +1452,9 @@ without `--blocking` to select this async method.
 
 ## NetStatusClient::refresh_blocking()
 
-Deprecated compatibility alias for `refresh_reachability_blocking()`. Both methods collect reachability only. Use `refresh_reachability_blocking()` for an existing synchronous interface, and prefer `refresh_reachability().await` in async application code. Keep blocking queries off the UI thread.
+This deprecated alias of [`refresh_reachability_blocking()`](#netstatusclientrefresh_reachability_blocking)
+samples only reachability. Keep blocking queries off the UI thread. In async
+code, use `refresh_reachability(timeout).await`.
 
 ### Required features
 
@@ -1469,7 +1472,7 @@ pub fn refresh_blocking(&self, timeout: Duration) -> Result<NetworkRefreshResult
 ### Steps
 
 Start the named view, check that it is `Running`, then call the method from a
-supported thread. New code should call `refresh_reachability_blocking()`.
+supported thread.
 
 ### Parameters
 
@@ -1501,7 +1504,7 @@ generic executor or depend on progress from the caller's runtime.
 | Context | Behavior |
 | --- | --- |
 | Ordinary application thread | Supported; the current thread waits for the query. |
-| Inside an application futures executor or Tokio runtime | Supported, including nested executors and current-thread Tokio; the SDK drives its own query and timer, but the calling thread is blocked. Prefer the async method when possible. |
+| Application runtime or executor | Supported, including nested executors and single-threaded runtimes. The SDK drives its own query and timer. The caller blocks, so prefer the async method when possible. |
 | SDK callback-pool thread | Supported because callbacks use separate threads. Entering the SDK runtime context alone does not make the callback a runtime worker. A long query still occupies its callback slot. |
 | SDK-managed runtime thread (including its blocking pool) or sampling worker | Rejected with `InvalidInput` and error-context field `network_status.refresh_blocking.context` to avoid blocking query progress. |
 
@@ -1553,8 +1556,9 @@ application work to complete.
 ### Return values
 
 `Ok(NetworkRefreshResult)` includes the fresh sampled reachability and merged
-snapshot. The compatibility network-name field is `None`, its source is `NotCollected`, and its diagnostics are empty. IP-stack data retains `BackgroundObservation` provenance. `Err(NetError)` never carries a
-cached snapshot as fresh success.
+snapshot. The network-name field is `None`, its source is `NotCollected` and its
+diagnostics are empty. IP-stack data comes from `BackgroundObservation`. A
+failed query returns `Err(NetError)` even when cached data is available.
 
 ### Errors and behavior
 
@@ -1629,17 +1633,16 @@ Already returned caller-owned values cannot be revoked.
 
 ### Example
 
-The complete [network-name observation example](network_name_migration.md#example)
-shows explicit admission, state handling and cleanup without printing names.
-See the [migration and lifecycle guide](network_name_migration.md) for result
-accessors and compatibility behavior.
+The [network-name example](network_names.md#example) shows how to create an
+observer, handle its states and close it without printing names. See the
+[observer guide](network_names.md) for result accessors and retention rules.
 
 ## Event and refresh values
 
 `NetworkEvent`, `NetworkEventKind`, `NetworkEventOptions`, `NetworkObservation`, `NetworkRefreshResult`,
 `NetworkNameSource`, and `NetworkIpStackSource` are available from
-`open_net::net_status` and the crate root. Existing `NetworkSnapshot` fields and
-state-subscription behavior remain source compatible; the network-name field is now always `None` in SDK-produced values.
+`open_net::net_status` and the crate root. Network snapshots produced by
+open-net always have `network_name = None`.
 
 | Event field | Meaning |
 | --- | --- |
@@ -1668,11 +1671,11 @@ counter domain. `loss_epoch` is retained shared history, not the event count.
 | `sampled_reachability` | This sampling window's own NLM result, which can differ from a later observation retained in `snapshot.reachability`. |
 | `sample_id` | Increasing sampling-start identifier within one engine; completion can be out of order and failures/cancellations can leave gaps. It is not an event sequence or snapshot revision. |
 | `sample_started_at`, `sampled_at` | Wall-clock bounds of the system-query window. Clock corrections may reverse wall time; use sample IDs for ordering. |
-| `network_name_source` | Always `NotCollected` for reachability refresh, including the deprecated aliases. `CachedObservation` remains an older compatibility variant. |
+| `network_name_source` | All reachability refresh methods return `NotCollected`. |
 | `network_name_diagnostics` | Always empty for reachability refresh. Name diagnostics belong to the explicit name observer. |
 | `ip_stack_source` | `BackgroundObservation`, explicitly identifying the IP-stack value as cached background evidence. |
 
-The new enums and refresh result are non-exhaustive. Include a wildcard when
+The enums and refresh result are non-exhaustive. Include a wildcard when
 matching enums outside the library, and read result fields rather than
 constructing refresh results yourself.
 
@@ -1809,7 +1812,7 @@ Import these types from `open_net::net_status` or the root re-exports: `NetworkS
 | `reachability` | `Option<NetworkStatus>` | `Some` for a current host-level observation; `None` when none exists. |
 | `ip_stack` | `Option<IpStack>` | `Some` for observed local protocol capability; `None` for no current observation. `Some(IpStack::None)` is distinct from `None`. |
 | `observed_at` | `Option<std::time::SystemTime>` | Wall-clock time of collection, or `None`. It is not a monotonic duration clock. |
-| `network_name` | `Option<String>` | Compatibility placeholder, always `None` in SDK-produced snapshots. Use a separate explicit name observer for Windows names; see the [migration guide](network_name_migration.md). |
+| `network_name` | `Option<String>` | Always `None` in snapshots produced by open-net. Use a [network-name observer](network_names.md) to read Windows network names. |
 
 | `MonitorState` variant | Meaning |
 | --- | --- |
@@ -2252,7 +2255,9 @@ Not applicable.
 
 Only one receive operation can borrow a receiver mutably at a time. The future is cancellation safe: cancelling a pending receive does not consume an update that was never returned. A live unchanged source can wait indefinitely; `stop()` alone does not end this receiver. Slow consumers may skip intermediate revisions.
 
-The type also implements `futures::Stream<Item = open_net::Result<T>>`. To use `StreamExt::next()` in your own code, add a direct `futures-util` dependency. This guide uses `recv()`, which needs no extra dependency.
+The receiver also implements `Stream<Item = open_net::Result<T>>`. If your
+application uses stream utilities, import `StreamExt` to call `next()`. The
+examples use `recv()` without any extra dependency.
 
 ### Example
 
@@ -2972,13 +2977,14 @@ fn main() -> Result<()> {
 
 ## Platform behavior and troubleshooting
 
-These notes describe the current implementation rather than a cross-platform validation report.
+The source of a reachability observation depends on the operating system.
+On all supported platforms, ordinary snapshots have `network_name = None`.
 
 | Platform | Observation behavior |
 | --- | --- |
-| macOS | `Available` requires netwatch to report a default-route interface and at least one IPv4/IPv6 capability. This is local route/interface evidence, not an Internet probe. A supplementary native path monitor triggers refreshes; failure to initialize that extra hint source is logged and leaves the netwatch path in use. The compatibility `network_name` field is always `None` in SDK-produced snapshots. |
-| Windows | Background reachability and all refresh methods use a dedicated sampler and never collect names. Reachability requires NetworkListManager Internet connectivity flags; a failed NLM query is not replaced with cached or netwatch reachability. IP-stack capability remains background netwatch evidence. Only an explicit name observer collects Wi-Fi SSID / NLM names through a separate service. |
-| Ubuntu / Linux | Uses netwatch capability flags plus a reachability query that checks operational interfaces and IPv4/IPv6 default routes from `/proc/net/route` and `/proc/net/ipv6_route`. This establishes local route/interface capability, not end-to-end Internet access. Missing route files permit a less detailed default-interface fallback; other read errors are retained as monitor errors. The compatibility `network_name` field is always `None` in SDK-produced snapshots. |
+| macOS | `Available` requires a default-route interface and IPv4 or IPv6 capability. A supplementary native path monitor triggers refreshes. If it fails to initialize, the library logs the error and continues using the interface monitor. |
+| Windows | A dedicated sampler checks Network List Manager (NLM) Internet connectivity flags. If a query fails, the sampler reports the failure without substituting cached or interface-based reachability. A separate observer collects Wi-Fi SSIDs or NLM names only on request. |
+| Linux | The monitor checks interface capability, operational interfaces and default routes in `/proc/net/route` and `/proc/net/ipv6_route`. Missing route files allow a less detailed check of the default interface. Other read errors surface as monitor errors. |
 
 After Windows monitoring is already `Running`, background sampling that encounters
 `TimedOut`, `QueueFull`, or sampling resource exhaustion retains its last
@@ -2987,14 +2993,17 @@ do not themselves establish a network failure. Initial startup still requires a
 successful first reachability sample; native reachability query failures can
 produce `Failed`. Ordinary monitoring never schedules name sampling. An explicit name observer is independent of connectivity start/stop; name failures cannot fail the reachability monitor. Stopping connectivity cancels its sampling future, and late native work cannot update a later generation. Manual `refresh_reachability()` always reports its own failure and never returns a retained snapshot as fresh success.
 
-The locally available `IpStack` uses netwatch's IPv4/IPv6 capability flags consistently across platforms. Reachability has platform-specific evidence. None of these mechanisms sends a request to your target server to prove that service healthy. A captive portal, DNS error, TLS error, or firewall can still make a request fail while the monitor says `Available`.
+On every platform, `IpStack` describes the IPv4 and IPv6 capabilities observed
+by the background interface monitor. The monitor never probes your target
+server. A captive portal, DNS error, TLS error or firewall can still prevent
+a request from succeeding while the monitor reports `Available`.
 
 | Symptom | Check and next step |
 | --- | --- |
 | All observation fields are `None` | Inspect `state`. Call and await `start()` if the view is `Stopped`; do not label it offline. |
 | Startup returns an error or state is `Failed` | Inspect the `NetError` kind, context and I/O kind. Keep raw error sources out of logs unless reviewed and sanitized. Correct OS/runtime access issues, then explicitly retry `start()` for a recoverable failure. |
 | `Available` but requests fail | Inspect the actual request's DNS, connection, TLS, timeout, and HTTP response errors. Monitor availability is host-level evidence. |
-| Ordinary snapshot has no network name | Expected: this compatibility field is always `None`. Explicitly create a Windows name observer if your application needs names. An observer's `Ready` result may still contain no name. |
+| Ordinary snapshot has no network name | This field is always `None`. Create a [Windows name observer](network_names.md) if needed. A successful `Ready` result can also contain no name. |
 | A callback never appears | Retain its `Subscription` handle; dropping it unsubscribes. Check callback registration errors and ensure the engine remains alive. |
 | Fewer state changes than expected | State updates are coalesced. Use `subscribe_events()` for ordered SDK commits; upstream OS notifications can still merge physical changes. |
 | Event receive fails with `CallbackOverflow` | The bounded queue ended after its retained prefix. Subscribe again for a new Initial baseline; the missing interval is not replayed. |
@@ -3035,22 +3044,19 @@ fn main() {
 }
 ```
 
-## API coverage and source references
+## API reference by task
 
 | Area | APIs covered |
 | --- | --- |
 | Engine ownership | `OpenNet::new`, `new_with_config`, `create_net_status_client`, `get_net_status_client`, `destroy_net_status_client` |
-| Client methods | `start`, `snapshot`, `subscribe`, `on_change`, `subscribe_events`, `on_event`, `on_recoverable_event`, `refresh` (deprecated), `refresh_reachability`, `refresh_blocking` (deprecated), `refresh_reachability_blocking`, `observe_network_names`, `stop`, `shutdown` |
-| Explicit name observation | `NetworkNameOptions`, `NetworkNameObserver`, `NetworkNameSnapshot`, `NetworkNameState`; see the [migration guide](network_name_migration.md). |
+| Client methods | `start`, `snapshot`, `subscribe`, `on_change`, `subscribe_events`, `subscribe_interface_events`, `on_event`, `on_recoverable_event`, `refresh_reachability`, `refresh_reachability_blocking`, `observe_network_names`, `query_lan_ipv4`, `stop`, `shutdown` |
+| Explicit name observation | `NetworkNameOptions`, `NetworkNameObserver`, `NetworkNameSnapshot`, `NetworkNameState`. See the [observer guide](network_names.md). |
 | Event and refresh values | `NetworkEvent`, `NetworkEventKind`, `NetworkEventOptions`, `NetworkObservation`, `NetworkRefreshResult`, `NetworkNameSource`, `NetworkIpStackSource` |
 | Snapshot values | All seven `NetworkSnapshot` fields; all current `MonitorState`, `NetworkStatus`, and `IpStack` variants |
 | Value helpers | `NetworkStatus::name`; `IpStack::name`, `has_ipv4`, `has_ipv6`, `is_dual_stack` |
 | Receivers | `StateReceiver::id`, `current`, `recv`, `unsubscribe`, `into_callback`; `EventReceiver::id`, `recv`, `try_recv`, `unsubscribe`, `into_callback`; stream and drop behavior |
 | Callback ownership | `Subscription::id`, `is_active`, `unsubscribe`, `close`; `CallbackContext::id`, `unsubscribe`; `SubscriptionId::as_u64` |
 | Shared state and discovery | `OpenNet::network_status_context`, `NetworkStatusContext::snapshot`, `network::preferred_lan_ipv4` |
-
-The contracts were checked against the [client API](../../src/api/net_status/net_status_client.rs), [snapshot types](../../src/api/net_status/mod.rs), [engine API](../../src/api/open_net.rs), [subscription API](../../src/api/subscription/mod.rs), [view lifecycle](../../src/module/net_status/inner/facade.rs), [shared context](../../src/module/net_status/inner/shared.rs), [LAN selection](../../src/module/net_status/lan_addr.rs).
-
 
 ## Engine configuration example
 
@@ -3200,7 +3206,11 @@ The updated owned configuration, storing Some(threads).
 
 ### Errors and behavior
 
-The last call replaces the previous value. Valid counts are 1 through 256; the setter itself does not reject invalid values. validate() or engine creation returns InvalidConfig for zero or a count above 256. None is the default and leaves Tokio defaults, including TOKIO_WORKER_THREADS, in effect. This is not a global cap on per-client I/O, callbacks, management or blocking threads.
+The last value wins. Valid counts are 1 through 256. The setter stores the value,
+and `validate()` or engine creation returns `InvalidConfig` for counts outside
+this range. With the default `None`, the runtime selects the worker count using
+its defaults and environment settings. This option applies only to management
+workers. Per-client I/O, callbacks and blocking operations can use other threads.
 
 ### Example
 
@@ -3238,7 +3248,10 @@ The updated owned configuration with the requested asynchronous queue capacity.
 
 ### Errors and behavior
 
-Defaults to 128. Valid capacity is 1 through tokio::sync::Semaphore::MAX_PERMITS, inclusive. The last setter wins; validate() or engine creation rejects values outside that range with InvalidConfig. The setting is fixed after engine creation and is separate from HTTP per-client admission/queue limits.
+The default is 128. Valid counts range from 1 through `usize::MAX >> 3`,
+inclusive. The last setter wins. `validate()` or engine creation returns
+`InvalidConfig` for values outside that range. The engine keeps its configured
+limit for its lifetime. Each HTTP client has separate admission and queue limits.
 
 ### Example
 
@@ -3276,7 +3289,10 @@ The updated owned configuration with the requested synchronous-call queue capaci
 
 ### Errors and behavior
 
-Defaults to 128 and accepts 1 through tokio::sync::Semaphore::MAX_PERMITS. The underlying channel is still MPSC; synchronous describes callers waiting for results. Values are validated by validate() or engine creation, not this setter. This does not change an already running engine or client queue.
+The default is 128. Valid counts range from 1 through `usize::MAX >> 3`.
+Synchronous callers wait for results from a multi-producer, single-consumer
+queue. Validation occurs at `validate()` or engine creation. Setting this value
+does not modify a running engine or a client queue.
 
 ### Example
 
@@ -3310,7 +3326,7 @@ Not applicable.
 
 ### Return values
 
-Some(count) if a worker count was explicitly set; None means Tokio defaults apply.
+`Some(count)` if a worker count was explicitly set. `None` selects the runtime default.
 
 ### Errors and behavior
 

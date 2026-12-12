@@ -16,12 +16,9 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 Public types below are re-exported by `open_net::api::http`. Runtime examples require a reachable HTTPS server with an accepted certificate and HTTP/2 ALPN support.
 
@@ -61,7 +58,7 @@ Updated `HttpClientConfig`; the setter itself does not return a `Result`. `valid
 
 `Http2Only` with an `http` initial base URL returns `InvalidConfig` for `http_version_policy`; direct cleartext h2c base URLs are rejected. A TLS peer that cannot negotiate h2 fails a request under `Http2Only` with a TLS/protocol error; there is no HTTP/1 fallback. `Auto` does not promise that the server will choose h2. The enum is non-exhaustive, so downstream exhaustive `match` statements require a wildcard arm.
 
-`Http2Only` never follows a redirect to an HTTP target or replays a request body there, including buffered POST bodies on 307/308 redirects. The independent [transport security policy](redirects.md) now prevents HTTPS-to-HTTP redirects in `Auto`, `Http1Only`, and builds without the HTTP/2 feature as well. Initial HTTP URLs remain supported by those modes under the default transport policy.
+`Http2Only` never follows a redirect to an HTTP target or replays a request body there, including buffered POST bodies on 307/308 redirects. The independent [transport security policy](redirects.md) prevents HTTPS-to-HTTP redirects in `Auto`, `Http1Only`, and builds without the HTTP/2 feature as well. Initial HTTP URLs remain supported by those modes under the default transport policy.
 
 The SDK handles every redirect for buffered requests, callbacks, stream opening and SSE opening. Installing an authentication provider or Cookie store does not select another redirect implementation. A rejected redirect returns `Protocol/Receive` with a URL-free `HttpRedirectError` source before connecting to the target. It is not automatically retried, even when protocol transport retries are enabled. `RedirectPolicy::none()`, a missing `Location`, or a non-replayable body can leave a response as an unfollowed 3xx. Check the returned status as well as handling request errors.
 
@@ -122,7 +119,10 @@ Construct a default tuning object, set only required overrides, then install usi
 | `keep_alive` `while_idle` | `bool` | For setter | Whether PINGs are allowed without an active request. |
 | `http2` | `Http2Config` | For installation | Entire owned tuning value; all fields are private. |
 
-Unspecified transport settings use the locked transport's defaults; the SDK does not expose those as fixed configuration values. These windows and frames are not a replacement for the buffered-response `max_response_bytes` limit or client admission capacity. Streaming consumers must enforce their own cumulative response-size bound.
+Unspecified settings use the transport's defaults, which can vary. Flow-control
+windows and frame sizes are independent of the buffered-response
+`max_response_bytes` limit and client admission capacity. Streaming consumers
+must enforce their own cumulative response-size bound.
 
 ### Callback parameters
 

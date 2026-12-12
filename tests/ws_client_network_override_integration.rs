@@ -8,7 +8,7 @@ use session::{session_options, SessionGuard};
 #[path = "support/tls.rs"]
 mod tls_support;
 
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use open_net::network::{
     ClientIdentity, NetworkConfig, ProxyConfig, RootCertificateMode, TlsConfig,
 };
@@ -125,13 +125,17 @@ impl Origin {
         let (observe, observed) = mpsc::unbounded_channel();
         let (close, mut close_requests) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            let mut sockets = Vec::new();
+            let mut sockets: JoinSet<TestResult> = JoinSet::new();
             let mut ordinal = 0usize;
             loop {
                 let (mut socket, _) = tokio::select! {
                     close = close_requests.recv() => {
                         close.ok_or("test close channel ended")?;
-                        sockets.clear();
+                        sockets.shutdown().await;
+                        continue;
+                    }
+                    Some(finished) = sockets.join_next(), if !sockets.is_empty() => {
+                        finished??;
                         continue;
                     }
                     accepted = listener.accept() => accepted?,
@@ -147,7 +151,21 @@ impl Origin {
                         derive_accept_key(key.as_bytes())
                     );
                     socket.write_all(response.as_bytes()).await?;
-                    sockets.push(socket);
+                    sockets.spawn(async move {
+                        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                            socket,
+                            tokio_tungstenite::tungstenite::protocol::Role::Server,
+                            None,
+                        )
+                        .await;
+                        while let Some(Ok(message)) = ws.next().await {
+                            if message.is_close() {
+                                ws.flush().await?;
+                                break;
+                            }
+                        }
+                        Ok(())
+                    });
                 } else {
                     let response = format!(
                         "HTTP/1.1 {status} Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

@@ -74,6 +74,16 @@ impl RetryState {
         }
     }
 
+    /// A valid schedule always permits the first attempt. Construct this
+    /// state only after the queue has actually accepted the initial frame.
+    #[cfg(feature = "tcp-client")]
+    pub(crate) fn after_admission(schedule: RetrySchedule) -> Self {
+        Self {
+            attempts: 1,
+            ..Self::new(schedule)
+        }
+    }
+
     pub(crate) fn attempts(&self) -> u32 {
         self.attempts
     }

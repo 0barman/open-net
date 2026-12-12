@@ -23,12 +23,9 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 The examples below do not send HTTP requests and need no server. `cargo run`
 executes them; network observation examples use the host platform's monitor.
@@ -50,9 +47,10 @@ result does not expire while waiting in the callback queue. Completion handles
 still wait for the callback and SDK resource cleanup; a callback that never
 returns can therefore keep `finished()` pending.
 
-`shutdown()` and `shutdown_graceful()` can be awaited without a caller Tokio
-runtime. The SDK owns the cleanup thread: once cleanup is accepted, cancelling
-one waiter or stopping its runtime does not abandon workers. Concurrent waiters
+`shutdown()` and `shutdown_graceful()` can be awaited on an external
+executor without entering the request runtime. The SDK owns the cleanup thread.
+After it accepts cleanup, cancelling a waiter or stopping the waiter's runtime
+leaves cleanup running. Concurrent waiters
 observe shared completion. If the operating system cannot start cleanup, the
 call returns `RuntimeUnavailable`, retains ownership of the workers and permits
 a later shutdown call to retry. Only successful completion confirms retirement.
@@ -328,7 +326,7 @@ Not applicable.
 
 ### Errors and behavior
 
-Concurrent callers share the same completion. Dropping one shutdown waiter does not reverse shutdown or allow another waiter to return before callbacks finish. Accepted callbacks still run to completion. The client cannot restart after shutdown. Worker cleanup is owned by the SDK and does not require a caller Tokio runtime. Never await this client's shutdown from one of its HTTP request callbacks; signal closure there and await it externally.
+Concurrent callers share the same completion. Dropping one shutdown waiter does not reverse shutdown or allow another waiter to return before callbacks finish. Accepted callbacks still run to completion. The client cannot restart after shutdown. The SDK owns worker cleanup. The caller can wait on another executor. Signal closure inside an HTTP request callback and await shutdown externally. The callback itself must finish before shutdown can complete.
 
 ### Example
 
@@ -432,11 +430,11 @@ Creation, retrieval and destruction signatures are listed in the
 client, awaits cleanup, then frees its trimmed name. Clones remain handles to a
 closed instance. Once a destruction job is submitted, cancelling its waiting
 future does not stop cleanup; the name remains reserved until cleanup finishes.
-While a slot is creating/closing, get/destroy report ConnectionClosing. A missing
-slot reports ClientNotFound. Shutting down a handle alone does not release its name.
-These creating/closing errors describe legacy registrations. For a managed
-registration, destroy joins its shared shutdown; get returns only an already
-initialized, open client.
+For clients registered with `create_http_client_with_config`, lookup and
+destruction return `ConnectionClosing` while creation or destruction is in progress.
+For managed registrations, destruction joins the shared shutdown and lookup
+returns only an initialized, open client. A missing registration returns
+`ClientNotFound`. Shutting down a raw handle alone leaves the name reserved.
 
 ## Choose a client ownership model
 
@@ -486,7 +484,7 @@ an external owner. See the [complete program](#managed-client-example).
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| name | &str | Yes | Trimmed engine registry name, shared with legacy named clients. |
+| name | &str | Yes | Trimmed engine registry name, shared with clients registered by `create_http_client_with_config`. |
 | config | HttpClientConfig | Yes | Fixed configuration owned by this registration. |
 
 ### Callback parameters
@@ -552,8 +550,8 @@ reinitializes the registration. Closing a returned raw client with
 `request_shutdown` or `shutdown` also prevents subsequent managed access;
 `cancel_all` only cancels requests and does not close the client.
 
-The managed wait does not require a caller Tokio runtime. HTTP requests still
-have their existing [runtime requirements](README.md#start-here). Initialization
+You can wait for initialization on another executor. HTTP requests have
+separate [runtime requirements](README.md#start-here). Initialization
 of another named client is independent of this client's shutdown wait.
 
 ### Example
@@ -636,7 +634,7 @@ The shared cleanup result, after request callbacks and HTTP workers have finishe
 
 Begins shutdown if needed. Concurrent waiters share completion. Dropping a waiter
 or its application runtime does not cancel cleanup; the wait itself does not
-require caller Tokio context. Once cleanup finishes, the name can be registered
+require the request runtime. Once cleanup finishes, the name can be registered
 again. Old managed/raw handles stay closed and cannot close a replacement with
 the same name. `OpenNet::destroy_http_client` also joins managed cleanup.
 If cleanup fails without confirming worker retirement, the error is retained
@@ -655,7 +653,7 @@ The [managed client example](#managed-client-example) joins both cleanup results
 
 This complete program creates workers without sending requests and requires no
 server. Each role is registered once. Applications can use
-`business.get().await?.get("/health").await` inside their enabled Tokio runtime
+`business.get().await?.get("/health").await` inside the [request runtime](README.md#start-here)
 to send a request; registration itself performs no network operation.
 
 ```rust

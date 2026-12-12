@@ -1,9 +1,5 @@
 # Transport security and HTTP redirects
 
-`HttpTransportSecurity` and `RedirectPolicy` were introduced in 0.3.3. The
-0.3.2 release does not provide these configurable policies or all of the
-guarantees below; its HTTP/2-only mode already has separate HTTPS restrictions.
-
 [HTTP guide](README.md) · [Configuration](configuration.md)
 
 Required feature: `http-client`. These policies do not require HTTP/2, auth, or
@@ -11,10 +7,10 @@ Cookie features. All public types below are re-exported by
 `open_net::api::http`. Configuration examples run offline and need no TLS provider
 until a client is constructed; see [TLS setup](tls_and_proxy.md) for client setup.
 
-Every HTTP client now prevents HTTPS-to-HTTP redirects by default, follows only
+Every HTTP client prevents HTTPS-to-HTTP redirects by default, follows only
 the original request's origin, and follows at most ten redirects per attempt.
 The rules apply to buffered requests, callback requests, stream opening, and SSE
-opening. SSE opens a GET request without an application request body.
+opening. `HttpClient::sse` opens a GET request without an application request body.
 
 Add this dependency from the application crate directory.
 
@@ -107,9 +103,8 @@ authorized redirect would preserve such a body, the SDK returns the received
 
 ## One redirect lifecycle
 
-The SDK disables reqwest's automatic redirects and processes each received
-response in one shared handler, regardless of installed providers. Within the
-existing attempt, that handler:
+The SDK applies the same redirect rules with or without authentication and
+Cookie providers. It processes each response within the current attempt.
 
 1. Checks cancellation and deadlines and updates the Cookie store once for the
    received response, when a store is installed.
@@ -121,9 +116,8 @@ existing attempt, that handler:
 5. Executes the next request under the same cancellation signal and remaining
    header, attempt, and total budgets.
 
-Common headers are merged by the SDK, with no second copy installed as reqwest
-defaults. A credential removed on a cross-origin hop cannot be reinserted by
-transport defaults. The auth provider stays disabled for the rest of that chain
+The SDK merges common headers once. Transport defaults cannot restore
+credentials removed on a cross-origin hop. The auth provider stays disabled for the rest of that chain
 after a cross-origin hop, even when a later hop returns to the original origin.
 Cookie selection still follows the destination's domain/path/Secure/SameSite
 rules. See [authentication](authentication.md) and [cookies](cookies.md).
@@ -172,10 +166,10 @@ An unfollowed 3xx is still an HTTP response. Inspect its status or use
 `HttpStatusPolicy::Success2xx`; `Ok(response)` alone does not imply that the
 redirect was followed or the application operation succeeded.
 
-## Migration examples
+## Configuration examples
 
-Applications that previously relied on automatic cross-origin redirects must
-enumerate trusted destinations. Include the effective port used by the service:
+To follow cross-origin redirects, list each trusted destination. Include the
+effective port used by each service.
 
 ```rust
 use open_net::api::http::{HttpClientConfig, HttpTransportSecurity, RedirectPolicy};
@@ -200,7 +194,7 @@ fn main() -> Result<(), NetError> {
 }
 ```
 
-To inspect redirect responses and decide what to do in application code:
+To inspect each redirect response in application code, disable automatic following.
 
 ```rust
 use open_net::api::http::{HttpClientConfig, RedirectPolicy};
@@ -220,20 +214,16 @@ fn main() -> Result<(), NetError> {
 }
 ```
 
-Existing initial HTTP configurations, such as a local development server,
-continue to work under `PreventDowngrade`. There is no option to re-enable
-HTTPS-to-HTTP redirect following. This change does not introduce a plaintext
-Basic/Bearer credential policy or change WebSocket transport policy.
+`PreventDowngrade` permits an initial HTTP URL, such as a local development
+server. It rejects every redirect from HTTPS to HTTP. For requests carrying
+Basic or Bearer credentials, use `HttpsOnly` to require HTTPS from the first
+request. WebSocket connections have separate transport settings.
 
-Provider-backed 301/302 redirects now preserve non-POST methods and bodies,
-matching the unified behavior above. Review endpoints that previously depended
-on an auth/Cookie provider causing PUT or PATCH to become GET. The separate
-replayability declaration still applies.
-
-The shared handler does not synthesize a `Referer` from a previous request URL.
-Applications that previously received this header from reqwest's automatic
-redirects should account for its absence. Explicit caller-supplied headers
-continue to follow the normal header and sensitive-header rules.
+For 301 and 302 responses, the SDK preserves non-POST methods and their bodies
+even with authentication or Cookie providers installed. The
+[body replay rules](#methods-and-bodies) apply to each hop. The SDK does not
+generate a `Referer` header from a request URL. Caller-supplied headers follow
+the same rules for forwarding and removing sensitive values.
 
 ## `RedirectPolicy::none()`
 
@@ -269,7 +259,7 @@ Returns the received 3xx without following or validating Location. Does not disa
 
 ### Example
 
-See the complete [configuration examples](#migration-examples).
+See the complete [configuration examples](#configuration-examples).
 
 ## `RedirectPolicy::same_origin()`
 
@@ -305,7 +295,7 @@ Only the original request origin is authorized. HTTPS-to-HTTP downgrades remain 
 
 ### Example
 
-See the complete [configuration examples](#migration-examples).
+See the complete [configuration examples](#configuration-examples).
 
 ## `RedirectPolicy::allow_origins()`
 
@@ -342,7 +332,7 @@ Rejects credentials, non-root paths, queries, fragments, backslashes, whitespace
 
 ### Example
 
-See the complete [configuration examples](#migration-examples).
+See the complete [configuration examples](#configuration-examples).
 
 ## `RedirectPolicy::with_max_redirects()`
 
@@ -378,7 +368,7 @@ Does not enable a disabled policy. The limit applies within each attempt.
 
 ### Example
 
-See the complete [configuration examples](#migration-examples).
+See the complete [configuration examples](#configuration-examples).
 
 ## `RedirectPolicy::is_enabled()`
 
@@ -414,7 +404,7 @@ Read-only; an enabled policy still validates each destination and hop budget.
 
 ### Example
 
-See the complete [configuration examples](#migration-examples).
+See the complete [configuration examples](#configuration-examples).
 
 ## `RedirectPolicy::max_redirects()`
 
@@ -450,7 +440,7 @@ The value does not indicate whether following is enabled.
 
 ### Example
 
-See the complete [configuration examples](#migration-examples).
+See the complete [configuration examples](#configuration-examples).
 
 ## `HttpClientConfig::with_redirect_policy()`
 
@@ -486,7 +476,7 @@ Applies to buffered, callback, streaming and SSE opening, independently of provi
 
 ### Example
 
-See the complete [configuration examples](#migration-examples).
+See the complete [configuration examples](#configuration-examples).
 
 ## `HttpClientConfig::redirect_policy()`
 
@@ -522,7 +512,7 @@ Read-only; does not expose an in-progress redirect chain.
 
 ### Example
 
-See the complete [configuration examples](#migration-examples).
+See the complete [configuration examples](#configuration-examples).
 
 ## `HttpClientConfig::with_transport_security()`
 
@@ -558,7 +548,7 @@ HttpsOnly rejects an HTTP base URL. Client validation rechecks the combination; 
 
 ### Example
 
-See the complete [configuration examples](#migration-examples).
+See the complete [configuration examples](#configuration-examples).
 
 ## `HttpClientConfig::transport_security()`
 
@@ -594,4 +584,4 @@ The default PreventDowngrade permits explicitly configured initial HTTP while fo
 
 ### Example
 
-See the complete [configuration examples](#migration-examples).
+See the complete [configuration examples](#configuration-examples).

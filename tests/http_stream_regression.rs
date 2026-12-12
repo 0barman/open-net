@@ -2,7 +2,8 @@
 
 use open_net::api::error::{ErrorKind, ErrorStage};
 use open_net::api::http::{
-    HttpClient, HttpClientConfig, HttpRequest, HttpRequestMethod, HttpRetryPolicy,
+    HttpClient, HttpClientConfig, HttpRequest, HttpRequestMethod, HttpRetryPolicy, HttpTimeouts,
+    TimeoutPhase,
 };
 use open_net::api::retry::{RetryEvent, RetrySchedule, RetrySetting};
 use std::sync::{Arc, Mutex};
@@ -88,31 +89,85 @@ async fn stream_total_deadline_remains_active_after_headers() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn stream_slow_consumer_cannot_read_ready_chunk_after_attempt_deadline() -> TestResult {
-    let (url, release, _peer) = peer().await?;
-    let client = HttpClient::new(HttpClientConfig::new(url)?, "stream-consumer-budget")?;
-    let mut response = client
-        .stream(
-            HttpRequest::builder()
-                .path("/")
-                .timeouts(
-                    open_net::api::http::HttpTimeouts::new()
-                        .with_attempt_timeout(Duration::from_millis(60)),
-                )
-                .build()?,
-        )
-        .await?;
-    let _ = release.send(());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let item = response.next_chunk().await;
-    check(
-        matches!(item, Some(Err(ref e)) if e.kind() == ErrorKind::TimedOut),
-        "expired ready data was delivered",
-    )?;
+enum TimeoutSource {
+    Request,
+    ClientConfig,
+}
+
+async fn advance_attempt_clock(duration: Duration) {
+    // Use real time for socket I/O. A permanently paused runtime can auto-advance
+    // to the next timer while waiting for the kernel to signal socket readiness.
+    tokio::time::pause();
+    tokio::time::advance(duration).await;
+    tokio::time::resume();
+}
+
+async fn stream_attempt_deadline(source: TimeoutSource, expected_stage: ErrorStage) -> TestResult {
+    const BUDGET: Duration = Duration::from_secs(30);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = HttpClientConfig::new(format!("http://{}", listener.local_addr()?))?;
+    let mut request = HttpRequest::builder()
+        .path("/")
+        .retry_setting(RetrySetting::Policy(HttpRetryPolicy::no_retry()));
+    match source {
+        TimeoutSource::Request => {
+            request = request.timeouts(HttpTimeouts::new().with_attempt_timeout(BUDGET))
+        }
+        TimeoutSource::ClientConfig => config.timeout = BUDGET,
+    }
+    let client = HttpClient::new(config, "stream-attempt-deadline")?;
+    let opening = client.stream(request.build()?);
+    tokio::pin!(opening);
+    let accept_request = async {
+        let (mut socket, _) = listener.accept().await?;
+        read_headers(&mut socket).await?;
+        TestResult::Ok(socket)
+    };
+    let mut socket = tokio::select! {
+        result = &mut opening => return Err(format!("stream completed before request arrived: {:?}", result.err()).into()),
+        socket = accept_request => socket?,
+    };
+    let error = if expected_stage == ErrorStage::Response {
+        // The request arrived, but the peer withholds all response headers.
+        advance_attempt_clock(BUDGET).await;
+        opening.await.err().ok_or("stream opened without headers")?
+    } else {
+        // Spend part of the original attempt before headers. A fresh budget
+        // starting at stream acquisition would still have 15 seconds at the read.
+        advance_attempt_clock(Duration::from_secs(20)).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut response = opening.await?;
+        socket.write_all(b"x").await?;
+        advance_attempt_clock(Duration::from_secs(15)).await;
+        let error = response
+            .next_chunk()
+            .await
+            .ok_or("missing body timeout")?
+            .expect_err("expired ready body was delivered");
+        assert!(
+            response.next_chunk().await.is_none(),
+            "terminal error must fuse stream"
+        );
+        error
+    };
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(error.context().stage, Some(expected_stage));
+    assert_eq!(error.timeout_phase(), Some(TimeoutPhase::Attempt));
     tokio::time::timeout(Duration::from_secs(1), client.drain()).await??;
     client.shutdown().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn stream_slow_consumer_cannot_read_ready_chunk_after_attempt_deadline() -> TestResult {
+    stream_attempt_deadline(TimeoutSource::Request, ErrorStage::Receive).await
+}
+
+#[tokio::test]
+async fn stream_attempt_timeout_before_headers_reports_response_stage() -> TestResult {
+    stream_attempt_deadline(TimeoutSource::Request, ErrorStage::Response).await
 }
 
 #[tokio::test]
@@ -464,19 +519,7 @@ async fn stream_total_deadline_before_headers_reports_deadline_exceeded() -> Tes
 
 #[tokio::test]
 async fn stream_config_timeout_includes_paused_consumption() -> TestResult {
-    let (url, release, _peer) = peer().await?;
-    let mut config = HttpClientConfig::new(url)?;
-    config.timeout = Duration::from_millis(60);
-    let client = HttpClient::new(config, "stream-config-timeout")?;
-    let mut response = client.stream(request(HttpRetryPolicy::no_retry())?).await?;
-    let _ = release.send(());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    check(
-        matches!(response.next_chunk().await, Some(Err(ref error)) if error.kind() == ErrorKind::TimedOut),
-        "config timeout lost during paused consumption",
-    )?;
-    client.shutdown().await?;
-    Ok(())
+    stream_attempt_deadline(TimeoutSource::ClientConfig, ErrorStage::Receive).await
 }
 
 #[tokio::test]

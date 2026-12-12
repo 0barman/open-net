@@ -208,8 +208,16 @@ impl ContextConnectTask {
                         .budget
                         .deadline()
                         .and_then(BudgetDeadline::expired_error);
+                    let retryable = failure.retryable()
+                        || (failure.stage() == ConnectStage::WebSocketUpgrade
+                            && failure.http_status().is_some_and(|status| {
+                                self.target
+                                    .runtime
+                                    .extra_upgrade_retry_statuses
+                                    .contains(&status)
+                            }));
                     let will_retry = exhausted.is_none()
-                        && failure.retryable()
+                        && retryable
                         && retry_allowed(policy, attempt, started_at.elapsed());
                     let retry = if will_retry {
                         let next_attempt = attempt.checked_add(1).ok_or_else(|| {
@@ -241,7 +249,7 @@ impl ContextConnectTask {
                                 Some(error) => error.kind(),
                                 None => crate::error::ErrorKind::TimedOut,
                             })
-                        } else if failure.retryable()
+                        } else if retryable
                             && matches!(policy, crate::ws::ReconnectPolicy::Backoff(_))
                         {
                             TerminationReason::RetryExhausted

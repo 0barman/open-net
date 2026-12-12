@@ -94,10 +94,10 @@ impl OpenNetLogger {
 
     /// Registers a subscription sharing immutable records with other listeners.
     ///
-    /// Only configured origins and levels are delivered. Exported log macros skip
-    /// content parameter evaluation when no subscription needs the origin/level;
-    /// another listener (including a legacy listener accepting every level) may
-    /// still require construction. Concurrent subscription changes can occur
+    /// Only configured origins and levels are delivered. The SDK skips
+    /// evaluating log arguments when no subscription needs the origin and level.
+    /// A legacy listener accepts every level for its origins and may still
+    /// require the record. Concurrent subscription changes can occur
     /// after this check. Legacy listeners receive owned records at delivery time
     /// and can still require a deep copy.
     ///
@@ -142,7 +142,7 @@ impl OpenNetLogger {
         logger::is_enabled(log_type)
     }
 
-    /// Used by exported macros to check joint origin and severity interest.
+    /// Checks joint origin and severity interest before constructing a record.
     #[doc(hidden)]
     pub fn is_enabled_for(log_type: LogType, level: LogLevel) -> bool {
         logger::is_enabled_for(log_type, level)

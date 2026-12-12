@@ -16,12 +16,9 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 All middleware types are exported from `open_net::api::http`. Use `open_net::async_trait` for trait implementations. `.await` waits without blocking an asynchronous worker; a middleware must avoid blocking work because the request's cancellation and total timeout depend on the future making progress.
 

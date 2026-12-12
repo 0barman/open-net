@@ -235,6 +235,7 @@ impl WSClientInner {
         self: &Arc<Self>,
         options: ConnectOptions,
         journal: Option<JournalOptions>,
+        extra_statuses: &[crate::StatusCode],
     ) -> Result<crate::ws::Session, NetError> {
         options.validate()?;
         if let Some(journal) = &journal {
@@ -256,6 +257,11 @@ impl WSClientInner {
                     })
             })
             .transpose()?;
+        let mut extra_upgrade_retry_statuses = Vec::new();
+        extra_upgrade_retry_statuses
+            .try_reserve_exact(extra_statuses.len())
+            .map_err(|error| NetError::with_source(ErrorKind::ResourceExhausted, error))?;
+        extra_upgrade_retry_statuses.extend(extra_statuses.iter().map(crate::StatusCode::as_u16));
         let previous;
         let (runtime, journal) = {
             let mut admission = self
@@ -310,6 +316,7 @@ impl WSClientInner {
                 tasks,
                 options.routing.clone(),
                 &options.reconnect,
+                extra_upgrade_retry_statuses,
                 Arc::clone(&self.queue),
                 Arc::clone(&self.urgent_queue),
                 self.shutdown.clone(),

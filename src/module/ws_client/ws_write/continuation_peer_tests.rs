@@ -186,6 +186,7 @@ fn context(
     generation: u64,
 ) -> TestResult<WriteLoopContext> {
     Ok(WriteLoopContext {
+        handshake: Default::default(),
         cancel_domain_gate: None,
         queue,
         urgent_queue,

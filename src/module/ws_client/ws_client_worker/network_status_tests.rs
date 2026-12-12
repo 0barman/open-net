@@ -76,7 +76,7 @@ async fn coalesced_network_loss_retires_io_without_ending_the_send_session() -> 
     let write_cancel = cancel.clone();
     let (control_tx, _control_rx) = mpsc::channel(1);
     worker.active_io = Some(ActiveIo {
-        peer_close: Arc::new(Default::default()),
+        handshake: Arc::new(Default::default()),
         generation: 9,
         cancel: cancel.clone(),
         control_tx,

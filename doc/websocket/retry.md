@@ -37,7 +37,7 @@ examples do not create an engine or connect to a server.
 | --- | --- | --- |
 | Ordinary message write | `WsSendRetryPolicy` | Initial write and permitted repeated writes |
 | Factory-backed request | `WsRequestRetryPolicy` | Initial request, write failure, response/attempt timeout and transient business response retries |
-| Connection establishment/recovery | Existing `ReconnectPolicy` | Its existing connection budget, independently of message/request attempts |
+| Connection establishment and recovery | `ReconnectPolicy` | Connection attempts have a separate budget |
 
 `RetrySchedule::max_attempts` includes the first attempt. The first attempt is
 immediate; each operation owns its own counters and jitter stream. Waiting for
@@ -71,10 +71,9 @@ selecting an error kind or returning Retry.
 
 ## Configure policies offline
 
-The example configures explicit three-attempt schedules. Backoff values are
-examples, not changed SDK defaults. The request classifier recognizes only a
-small illustrative `BUSY` byte response; adapt it to the actual application
-protocol.
+The example sets three attempts with delays of 200 ms and 500 ms. The
+request classifier retries a `BUSY` response. Adapt this check to the
+application protocol.
 
 ```rust
 use open_net::{
@@ -499,23 +498,19 @@ late responses cannot restart it. Backoff and reconnect waits remain bounded by
 the total operation budget. Request capacity stays owned across retries; a
 single available request slot does not need a second slot for its next attempt.
 
-## API migration
+## Reading retry results
 
-| Previous entry | Current behavior/API |
-| --- | --- |
-| Common retry imports previously used from `open_net::api::http` | Import `Backoff`, `RetrySetting`, `RetryContext`, `RetryEvent`, `RetryObserver`, `RetryObserverHandle` and `RetryReport` from `open_net::api::retry`; no HTTP feature is required for these types |
-| `SendRetryPolicy` | `WsSendRetryPolicy` composed with `RetrySchedule` |
-| `SendOptions.retry` | `retry_setting: RetrySetting<WsSendRetryPolicy>` |
-| Client configuration struct literals | Include two new default-policy fields or use `..Default::default()` |
-| New logical operation API | `RequestClient::request_with_factory`, `RequestAttemptContext`, `WsRequestOperationOptions`, `WsRequestOperationBuilder`, `WsRequestOperationReceipt`, `WsRequestOperationHandle` |
-| Response reporting | New `MessageReceipt::retry_report()` and `Response::retry_report()`; operation handle supplies a live snapshot; `NetError::retry_report()` retains final failure statistics |
-| WebSocket timeout diagnostics | New non-exhaustive `WsTimeoutPhase`, `NetError::ws_timeout_phase()` and `ErrorContext::ws_timeout_phase`; `WsRequestRetryOn::with_attempt_timeout` controls whole-attempt expiry independently |
-| `ErrorContext` under `ws-client` | Adds public `ws_timeout_phase: Option<WsTimeoutPhase>`. The struct was already non-exhaustive; external consumers still construct it with `ErrorContext::default()` and then assign public fields, not a struct literal or struct-update expression |
-| Exhaustive `TaskSource` matches | Add `TaskSource::RequestOperation(metadata)` for logical factory requests; existing Message and Request variants remain. The new payload is `Arc<Metadata>` and excludes the factory and idempotency key |
-| Fixed `Request::new(id, message)`, `RequestClient::request/execute` | Existing signatures remain single-attempt; use the factory entry point for multiple attempts |
-| Fixed `RequestHandle::registration()` | Remains one registration; logical operations use `current_registration()` snapshots |
-| `ReconnectPolicy` and `BackoffConfig` | Existing public behavior and defaults remain independent |
-| `open_net::ws::RetryDecision` | Remains the connection-event type; import common classifier decisions from `open_net::api::retry::RetryDecision` |
+Use `MessageReceipt::retry_report()` for a write and `Response::retry_report()`
+for a completed request. The operation handle provides a live snapshot.
+`NetError::retry_report()` provides the final statistics for a failed operation.
+
+For a timeout, read `NetError::ws_timeout_phase()` or
+`ErrorContext::ws_timeout_phase`. Include a fallback arm when matching
+`WsTimeoutPhase` because the enum is non-exhaustive. To construct an
+`ErrorContext`, start with `ErrorContext::default()` and assign the public fields.
+
+Use `open_net::api::retry::RetryDecision` in a classifier.
+`open_net::ws::RetryDecision` describes a connection retry event.
 
 ## `WsSendRetryPolicy::no_retry()`
 

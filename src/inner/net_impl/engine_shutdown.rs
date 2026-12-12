@@ -176,6 +176,8 @@ impl EngineShutdown {
 struct Resources {
     #[cfg(feature = "quality-doctor")]
     quality: crate::module::quality::QualityOwner,
+    #[cfg(feature = "tcp-client")]
+    tcp: Arc<super::tcp_clients::TcpClients>,
     common: Arc<CommonEngine>,
     #[cfg(feature = "net-status")]
     network: Arc<crate::module::net_status::inner::shared::SharedNetworkService>,
@@ -196,6 +198,8 @@ impl Resources {
         Self {
             #[cfg(feature = "quality-doctor")]
             quality: inner.quality.clone(),
+            #[cfg(feature = "tcp-client")]
+            tcp: inner.tcp_clients.clone(),
             common: inner.common_engine.clone(),
             #[cfg(feature = "net-status")]
             network: inner.network_status.clone(),
@@ -212,6 +216,8 @@ impl Resources {
 
     fn retire(self) -> Outcome {
         let mut outcome = self.common.drain_management().map_err(NetError::from);
+        #[cfg(feature = "tcp-client")]
+        self.common.runtime_handle().block_on(self.tcp.retire());
         #[cfg(feature = "ws-client")]
         {
             let entries: Vec<_> = self
@@ -333,6 +339,8 @@ impl OpenNetInner {
             return;
         };
         let dropped = shutdown.mark(dropped);
+        #[cfg(feature = "tcp-client")]
+        self.tcp_clients.begin_close();
         // Snapshot under short registry locks; never wake user code while locked.
         #[cfg(feature = "net-status")]
         self.network_status.request_close();

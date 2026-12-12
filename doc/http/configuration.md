@@ -1,6 +1,6 @@
 # HTTP client configuration
 
-Required feature: `http-client`. This guide describes the checked-out source. Run the dependency commands from your application crate.
+Enable `http-client`. Run the dependency commands from your application crate.
 
 ```sh
 cargo add open-net --no-default-features --features http-client
@@ -15,12 +15,9 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 All types below are in `open_net::api::http`; `Duration` is `std::time::Duration`. Configuration builders consume and return ownership of the configuration. Fallible setters consume the original configuration even on `Err(NetError)`; the error does not return it. Clone first if a previous configuration must remain available. `?` returns early on failure. Create a new client to apply changed settings; changing a retained configuration does not reconfigure a running client. `Clone` copies ordinary settings and shares explicitly installed `Arc` providers.
 
@@ -55,20 +52,26 @@ Public fields and initial values:
 
 | Field | Type | Default and bounds |
 | --- | --- | --- |
-| `base_url` | URL value (`reqwest::Url`) | Parsed input; normally construct via `new` without adding reqwest as a dependency. |
+| `base_url` | `Url` | `HttpClientConfig::new` parses the supplied URL. The `http-client-cookies` feature also exports the type as `open_net::api::http::Url`. |
 | `common_headers` | `HeaderMap` | Empty. SDK-managed transport headers are rejected. |
 | `timeout` | `Duration` | 30 seconds per attempt; positive and representable on the monotonic clock. |
 | `tcp_keepalive` | `Option<Duration>` | `Some(15 seconds)`; `None` disables it, direct `Some(Duration::ZERO)` is invalid. |
 | `max_response_bytes` | `usize` | 1,073,741,824 bytes (1024 MiB); must be positive. Applies to buffered response collection; streaming consumers must enforce their own cumulative byte limit. |
-| `request_queue_capacity` | `usize` | 128; `1..=tokio::sync::Semaphore::MAX_PERMITS`. |
+| `request_queue_capacity` | `usize` | Defaults to 128. Valid range is `1..=Semaphore::MAX_PERMITS`. |
 | `response_queue_capacity` | `usize` | 128; same range. |
 | `callback_queue_capacity` | `usize` | 128; same range. |
 | `default_retry_policy` | `HttpRetryPolicy` | `HttpRetryPolicy::no_retry()`. |
-| `tls` | `HttpTlsConfig` | Built-in WebPKI roots, no custom roots, client identity or explicit cryptographic provider. |
+| `tls` | `HttpTlsConfig` | Built-in trust roots, no custom roots, client identity or explicit cryptographic provider. |
 | `proxy` | `Option<HttpProxyConfig>` | `None`. |
 | `environment_proxy` | `bool` | `false`. |
 
-The remaining settings are private. Defaults are: no dedicated connect timeout, inherited phase timeouts, `HttpAdmissionPolicy::Wait`, transport security that prevents HTTPS-to-HTTP redirects, same-origin redirects with at most ten followed hops, no Cookie store, no authentication provider, no middleware, and, with HTTP/2 enabled, `HttpVersionPolicy::Auto` and default `Http2Config`. See [transport security and redirects](redirects.md) for the independent policy setters and migration examples. Optional settings exist only with their respective features.
+The remaining settings are private. By default, the client inherits phase
+timeouts, has no dedicated connect timeout and uses `HttpAdmissionPolicy::Wait`.
+It prevents HTTPS-to-HTTP redirects and follows up to ten same-origin hops.
+See [transport security and redirects](redirects.md) for policy setters and
+configuration examples. Optional settings require their corresponding features.
+The client starts without a Cookie store, authentication provider or middleware.
+When HTTP/2 is enabled it uses `HttpVersionPolicy::Auto` and the default `Http2Config`.
 
 ### Callback parameters
 
@@ -215,7 +218,7 @@ Setters return updated configuration, with `Result` where validation can fail. `
 
 ### Errors and behavior
 
-Invalid durations, zero body limits, or out-of-range capacities return `InvalidConfig`. The legacy attempt timeout excludes admission, resets on retry, includes preparation and body consumption, and loses precedence to explicit phase settings regardless of setter order. Dedicated connect timeout includes DNS, proxy negotiation and TLS for new connections. Reused connections do not start that budget. TCP keepalive accepts nonzero durations without an additional SDK upper-bound check.
+Invalid durations, zero body limits, or out-of-range capacities return `InvalidConfig`. The per-attempt `timeout` field excludes admission, resets on retry, includes preparation and body consumption, and loses precedence to explicit phase settings regardless of setter order. Dedicated connect timeout includes DNS, proxy negotiation and TLS for new connections. Reused connections do not start that budget. TCP keepalive accepts nonzero durations without an additional SDK upper-bound check.
 
 The request quota remains occupied through callback completion or stream completion/drop. Retries retain it while waiting. A buffered response larger than the body limit fails with `ItemTooLarge`; it is not silently truncated. Streaming and SSE consumers must count delivered bytes themselves and drop/cancel the stream when their application limit is reached. Pending callers also retain their own request bodies, so queue capacity alone does not bound all application memory.
 
@@ -462,7 +465,7 @@ HttpClientConfig::with_timeout(self, timeout: Duration) -> Result<Self, NetError
 
 ### Steps
 
-Choose the legacy per-attempt duration, call the setter, and install the returned configuration.
+Choose the fallback duration for each attempt, call the setter, and install the returned configuration.
 
 ### Parameters
 
@@ -474,7 +477,7 @@ None.
 
 ### Return values
 
-`Ok(Self)` with the replacement legacy timeout, or `Err(NetError)`.
+`Ok(Self)` with the updated `timeout` field, or `Err(NetError)`.
 
 ### Errors and behavior
 
@@ -610,7 +613,7 @@ Choose the request queue slot count before constructing the client and retain th
 
 ### Parameters
 
-`request_queue_capacity` is required, measured in slots, and must be in `1..=tokio::sync::Semaphore::MAX_PERMITS`. The default is 128.
+`request_queue_capacity` is required, measured in slots, and must be in `1..=Semaphore::MAX_PERMITS`. The default is 128.
 
 ### Callback parameters
 
@@ -646,7 +649,7 @@ Choose the response queue slot count before constructing the client and retain t
 
 ### Parameters
 
-`response_queue_capacity` is required, measured in slots, and must be in `1..=tokio::sync::Semaphore::MAX_PERMITS`. The default is 128.
+`response_queue_capacity` is required, measured in slots, and must be in `1..=Semaphore::MAX_PERMITS`. The default is 128.
 
 ### Callback parameters
 
@@ -682,7 +685,7 @@ Choose the callback queue slot count before constructing the client and retain t
 
 ### Parameters
 
-`callback_queue_capacity` is required, measured in slots, and must be in `1..=tokio::sync::Semaphore::MAX_PERMITS`. The default is 128.
+`callback_queue_capacity` is required, measured in slots, and must be in `1..=Semaphore::MAX_PERMITS`. The default is 128.
 
 ### Callback parameters
 

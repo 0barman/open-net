@@ -9,7 +9,11 @@ use std::{
     time::Duration,
 };
 
+use crossbeam_queue::ArrayQueue;
 use futures_util::FutureExt;
+
+mod lifecycle;
+use lifecycle::{restore_selection, Lifecycle, Selection};
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::api::quality::*;
@@ -167,22 +171,26 @@ impl QualityContext {
             kind,
             detailed,
         };
+        let lifecycle = Arc::new(Lifecycle::default());
         let at = collector.now();
-        if !collector.emit(Event {
-            reference,
-            at,
-            bytes: 0,
-            bytes_saturated: false,
-            phase_overflow: 0,
-            kind: EventKind::Begin {
-                protocol,
-                client_id,
+        if !collector.emit(
+            Event {
+                reference,
+                at,
+                bytes: 0,
+                bytes_saturated: false,
+                phase_overflow: 0,
+                kind: EventKind::Begin {
+                    lifecycle: lifecycle.clone(),
+                    protocol,
+                    client_id,
+                },
             },
-        }) {
+            || {},
+        ) {
             collector.active_probes.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
-        increment(&collector.begin_enqueued);
         Some(QualityProbe {
             lease: Arc::new(ProbeLease {
                 collector: collector.clone(),
@@ -192,7 +200,7 @@ impl QualityContext {
                 bytes_saturated: AtomicBool::new(false),
                 phase_events: AtomicU64::new(0),
                 phase_overflow: AtomicU64::new(0),
-                finished: AtomicBool::new(false),
+                lifecycle,
             }),
         })
     }
@@ -221,18 +229,42 @@ struct ProbeFields {
     cycle: AtomicU64,
     operation: AtomicU64,
 }
+// Keep the probe's id + 1 encoding until the reader materializes a phase.
+// A phase captures these values at its start. Parent links belong to the
+// report only. Neither a pointer back to the probe nor a heap allocation is
+// needed for queued events.
+#[derive(Clone, Copy, Default)]
+struct PhaseFields {
+    attempt: u64,
+    hop: u64,
+    connection: u64,
+    session: u64,
+    cycle: u64,
+    operation: u64,
+}
+
 impl ProbeFields {
-    fn snapshot(&self) -> QualityAssociations {
-        fn value(field: &AtomicU64) -> Option<u64> {
-            field.load(Ordering::Relaxed).checked_sub(1)
+    fn snapshot(&self) -> PhaseFields {
+        PhaseFields {
+            attempt: self.attempt.load(Ordering::Relaxed),
+            hop: self.hop.load(Ordering::Relaxed),
+            connection: self.connection.load(Ordering::Relaxed),
+            session: self.session.load(Ordering::Relaxed),
+            cycle: self.cycle.load(Ordering::Relaxed),
+            operation: self.operation.load(Ordering::Relaxed),
         }
+    }
+}
+
+impl PhaseFields {
+    fn decode(self) -> QualityAssociations {
         QualityAssociations {
-            attempt: value(&self.attempt),
-            hop: value(&self.hop),
-            connection: value(&self.connection),
-            session: value(&self.session),
-            cycle: value(&self.cycle),
-            operation: value(&self.operation),
+            attempt: self.attempt.checked_sub(1),
+            hop: self.hop.checked_sub(1),
+            connection: self.connection.checked_sub(1),
+            session: self.session.checked_sub(1),
+            cycle: self.cycle.checked_sub(1),
+            operation: self.operation.checked_sub(1),
             parent: None,
         }
     }
@@ -252,11 +284,11 @@ struct ProbeLease {
     bytes_saturated: AtomicBool,
     phase_events: AtomicU64,
     phase_overflow: AtomicU64,
-    finished: AtomicBool,
+    lifecycle: Arc<Lifecycle>,
 }
 impl ProbeLease {
     fn reserve_phase(&self) -> Option<u64> {
-        if self.finished.load(Ordering::Relaxed) {
+        if self.lifecycle.finished.load(Ordering::Relaxed) {
             return None;
         }
         match self
@@ -274,7 +306,12 @@ impl ProbeLease {
 }
 impl Drop for ProbeLease {
     fn drop(&mut self) {
-        if !self.finished.load(Ordering::Relaxed) {
+        if !self.lifecycle.finished.load(Ordering::Relaxed) {
+            if let Some(_write) = self.collector.enter() {
+                increment(&self.collector.unfinished_on_drop);
+                self.lifecycle.finished.store(true, Ordering::Release);
+                self.fallback(self.collector.now(), true);
+            }
             self.collector.active_probes.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -287,18 +324,17 @@ impl QualityProbe {
         let instance_id = (self.lease.reference.detailed || !detail_phase(phase))
             .then(|| self.lease.reserve_phase())
             .flatten();
-        let started = if instance_id.is_some() {
-            self.lease.collector.now()
+        let (started, fields) = if instance_id.is_some() {
+            (self.lease.collector.now(), self.lease.fields.snapshot())
         } else {
-            Duration::ZERO
+            (Duration::ZERO, PhaseFields::default())
         };
-        let fields = self.lease.fields.snapshot();
         if let Some(instance_id) = instance_id.filter(|_| self.lease.reference.detailed) {
             self.emit_at(
                 EventKind::PhaseStarted {
                     instance_id,
                     phase,
-                    fields: fields.clone(),
+                    fields,
                 },
                 started,
             );
@@ -328,7 +364,7 @@ impl QualityProbe {
     }
     /// Byte accounting has no clock read or ingress event per chunk/frame.
     pub(crate) fn bytes(&self, count: u64) {
-        if count == 0 || self.lease.finished.load(Ordering::Relaxed) {
+        if count == 0 || self.lease.lifecycle.finished.load(Ordering::Relaxed) {
             return;
         }
         let previous = self
@@ -342,9 +378,17 @@ impl QualityProbe {
             self.lease.bytes_saturated.store(true, Ordering::Relaxed);
         }
     }
-    #[cfg(feature = "ws-client")]
+    #[cfg(any(feature = "ws-client", feature = "tcp-client"))]
     pub(crate) fn heartbeat_schedule_delay(&self, delay: Duration) {
         self.emit(EventKind::HeartbeatScheduleDelay(delay));
+    }
+    #[cfg(feature = "tcp-client")]
+    pub(crate) fn tcp_send(
+        &self,
+        priority: crate::tcp::Priority,
+        replay: Option<crate::tcp::ReplaySafety>,
+    ) {
+        self.emit(EventKind::TcpSendOptions(priority, replay));
     }
     pub(crate) fn result(&self, outcome: QualityOutcome) {
         self.emit(EventKind::Result {
@@ -397,6 +441,7 @@ impl QualityProbe {
     pub(crate) fn finish(&self) {
         if self
             .lease
+            .lifecycle
             .finished
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
@@ -440,7 +485,7 @@ impl QualityProbe {
         self.emit(EventKind::Parent(value));
     }
     fn emit(&self, kind: EventKind) {
-        if self.lease.finished.load(Ordering::Relaxed) {
+        if self.lease.lifecycle.finished.load(Ordering::Relaxed) {
             return;
         }
         self.emit_open(kind);
@@ -449,14 +494,48 @@ impl QualityProbe {
         self.emit_at(kind, self.lease.collector.now());
     }
     fn emit_at(&self, kind: EventKind, at: Duration) {
-        self.lease.collector.emit(Event {
-            reference: self.lease.reference,
-            at,
-            bytes: self.lease.bytes.load(Ordering::Relaxed),
-            bytes_saturated: self.lease.bytes_saturated.load(Ordering::Relaxed),
-            phase_overflow: self.lease.phase_overflow.load(Ordering::Relaxed),
-            kind,
-        });
+        let life = &self.lease.lifecycle;
+        if let EventKind::Result {
+            outcome,
+            failure,
+            http_status,
+        } = kind
+        {
+            // emit() may have been preempted before sampling the timestamp.
+            // Do not let a later result become backdated through the fallback.
+            if life.finished.load(Ordering::Acquire) || life.selected.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            // Publish the selected result before offering the event. A
+            // concurrently accepted Finish can then recover this first fact.
+            let _ = life.result.set(Selection {
+                at,
+                outcome,
+                failure,
+                http_status,
+            });
+        }
+        let finish = matches!(kind, EventKind::Finish);
+        let result = matches!(kind, EventKind::Result { .. });
+        self.lease.collector.emit(
+            Event {
+                reference: self.lease.reference,
+                at,
+                bytes: self.lease.bytes.load(Ordering::Relaxed),
+                bytes_saturated: self.lease.bytes_saturated.load(Ordering::Relaxed),
+                phase_overflow: self.lease.phase_overflow.load(Ordering::Relaxed),
+                kind,
+            },
+            || {
+                life.lost.store(true, Ordering::Release);
+                if result {
+                    life.result_lost.store(true, Ordering::Release);
+                }
+                if finish {
+                    self.lease.fallback(at, false);
+                }
+            },
+        );
     }
 }
 fn detail_phase(phase: PhaseKind) -> bool {
@@ -475,7 +554,7 @@ pub(crate) struct QualityPhaseGuard {
     instance_id: u64,
     phase: PhaseKind,
     started: Duration,
-    fields: QualityAssociations,
+    fields: PhaseFields,
     finished: bool,
 }
 impl QualityPhaseGuard {
@@ -486,20 +565,25 @@ impl QualityPhaseGuard {
     fn complete(&mut self) {
         if !self.finished {
             self.finished = true;
-            if !self.lease.finished.load(Ordering::Relaxed) {
-                self.lease.collector.emit(Event {
-                    reference: self.lease.reference,
-                    at: self.lease.collector.now(),
-                    bytes: self.lease.bytes.load(Ordering::Relaxed),
-                    bytes_saturated: self.lease.bytes_saturated.load(Ordering::Relaxed),
-                    phase_overflow: self.lease.phase_overflow.load(Ordering::Relaxed),
-                    kind: EventKind::Phase {
-                        instance_id: self.instance_id,
-                        phase: self.phase,
-                        started: Some(self.started),
-                        fields: self.fields.clone(),
+            if !self.lease.lifecycle.finished.load(Ordering::Relaxed) {
+                self.lease.collector.emit(
+                    Event {
+                        reference: self.lease.reference,
+                        at: self.lease.collector.now(),
+                        bytes: self.lease.bytes.load(Ordering::Relaxed),
+                        bytes_saturated: self.lease.bytes_saturated.load(Ordering::Relaxed),
+                        phase_overflow: self.lease.phase_overflow.load(Ordering::Relaxed),
+                        kind: EventKind::Phase {
+                            instance_id: self.instance_id,
+                            phase: self.phase,
+                            started: Some(self.started),
+                            fields: self.fields,
+                        },
                     },
-                });
+                    || {
+                        self.lease.lifecycle.lost.store(true, Ordering::Release);
+                    },
+                );
             }
         }
     }
@@ -552,10 +636,12 @@ impl Event {
                 Some(*phase),
                 Some(*instance_id),
             ),
-            #[cfg(feature = "ws-client")]
+            #[cfg(any(feature = "ws-client", feature = "tcp-client"))]
             EventKind::HeartbeatScheduleDelay(_) => {
                 (QualityEventKind::HeartbeatScheduleDelay, None, None)
             }
+            #[cfg(feature = "tcp-client")]
+            EventKind::TcpSendOptions(..) => (QualityEventKind::TcpSendOptions, None, None),
             EventKind::Result { .. } => (QualityEventKind::Result, None, None),
             EventKind::Association(..) => (QualityEventKind::Association, None, None),
             EventKind::Parent(_) => (QualityEventKind::Parent, None, None),
@@ -575,6 +661,7 @@ impl Event {
 }
 enum EventKind {
     Begin {
+        lifecycle: Arc<Lifecycle>,
         protocol: QualityProtocol,
         client_id: u64,
     },
@@ -582,17 +669,19 @@ enum EventKind {
         instance_id: u64,
         phase: PhaseKind,
         started: Option<Duration>,
-        fields: QualityAssociations,
+        fields: PhaseFields,
     },
     PhaseStarted {
         instance_id: u64,
         phase: PhaseKind,
-        fields: QualityAssociations,
+        fields: PhaseFields,
     },
     #[cfg(feature = "http-client")]
     HttpVersion(QualityHttpVersion),
-    #[cfg(feature = "ws-client")]
+    #[cfg(any(feature = "ws-client", feature = "tcp-client"))]
     HeartbeatScheduleDelay(Duration),
+    #[cfg(feature = "tcp-client")]
+    TcpSendOptions(crate::tcp::Priority, Option<crate::tcp::ReplaySafety>),
     Result {
         outcome: QualityOutcome,
         failure: Option<QualityFailure>,
@@ -603,20 +692,40 @@ enum EventKind {
     Finish,
 }
 
+// Stop flags and the number of writers share a modification order. A close
+// either sees a registered submission or the writer sees the stop bit. Count
+// only the short publication (including overflow recovery), never live probes.
+const CLOSED: u64 = 1 << 63;
+const FAILED: u64 = 1 << 62;
+const STOPPED: u64 = CLOSED | FAILED;
+
+struct Submission<'a>(&'a AtomicU64);
+impl Drop for Submission<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub(crate) struct Collector {
     config: QualityDoctorConfig,
     scope: u64,
     epoch: Instant,
-    closed: AtomicBool,
-    failed: AtomicBool,
+    submissions: AtomicU64,
     next_record: AtomicU64,
-    ingress: Mutex<VecDeque<Event>>,
+    ingress: ArrayQueue<Event>,
+    drain: AtomicU64,
+    #[cfg(test)]
+    inject_full: AtomicBool,
     drop_summaries: Mutex<VecDeque<QualityDropSummary>>,
     store: Mutex<Store>,
     begin_attempted: AtomicU64,
     begin_enqueued: AtomicU64,
     ingress_dropped: AtomicU64,
-    ingress_lock_contended_dropped: AtomicU64,
+    begin_dropped: AtomicU64,
+    phase_events_dropped: AtomicU64,
+    result_dropped: AtomicU64,
+    finish_dropped: AtomicU64,
+    unfinished_on_drop: AtomicU64,
     ingress_queue_full_dropped: AtomicU64,
     ingress_closed_rejected: AtomicU64,
     ingress_failed_rejected: AtomicU64,
@@ -628,6 +737,9 @@ pub(crate) struct Collector {
     capabilities: Arc<QualityCapabilities>,
 }
 struct Store {
+    #[cfg(test)]
+    report_copies: usize,
+    pending: HashMap<u64, Arc<Lifecycle>>,
     records: HashMap<u64, QualityReport>,
     order: VecDeque<u64>,
     tombstones: VecDeque<u64>,
@@ -637,8 +749,6 @@ struct Store {
     subscribers: Vec<Subscriber>,
     next_subscriber: u64,
     closed: bool,
-    batch_gap: bool,
-    carry_gap: bool,
 }
 struct Subscriber {
     id: u64,
@@ -660,11 +770,17 @@ impl Collector {
         let records = config.limits.active + config.limits.history;
         Self {
             capabilities: Arc::new(capabilities(&config)),
-            ingress: Mutex::new(VecDeque::with_capacity(config.limits.ingress)),
+            ingress: ArrayQueue::new(config.limits.ingress),
+            drain: AtomicU64::new(0),
+            #[cfg(test)]
+            inject_full: AtomicBool::new(false),
             drop_summaries: Mutex::new(VecDeque::with_capacity(
                 MAX_DROP_SUMMARIES.min(config.limits.ingress),
             )),
             store: Mutex::new(Store {
+                #[cfg(test)]
+                report_copies: 0,
+                pending: HashMap::with_capacity(config.limits.active),
                 records: HashMap::with_capacity(records),
                 order: VecDeque::with_capacity(records),
                 tombstones: VecDeque::with_capacity(config.limits.history),
@@ -676,19 +792,20 @@ impl Collector {
                 subscribers: Vec::with_capacity(config.limits.subscriptions),
                 next_subscriber: 1,
                 closed: false,
-                batch_gap: false,
-                carry_gap: false,
             }),
             config,
             scope,
             epoch: Instant::now(),
-            closed: AtomicBool::new(false),
-            failed: AtomicBool::new(invalid || scope == 0),
+            submissions: AtomicU64::new(if invalid || scope == 0 { FAILED } else { 0 }),
             next_record: AtomicU64::new(1),
             begin_attempted: AtomicU64::new(0),
             begin_enqueued: AtomicU64::new(0),
             ingress_dropped: AtomicU64::new(0),
-            ingress_lock_contended_dropped: AtomicU64::new(0),
+            begin_dropped: AtomicU64::new(0),
+            phase_events_dropped: AtomicU64::new(0),
+            result_dropped: AtomicU64::new(0),
+            finish_dropped: AtomicU64::new(0),
+            unfinished_on_drop: AtomicU64::new(0),
             ingress_queue_full_dropped: AtomicU64::new(0),
             ingress_closed_rejected: AtomicU64::new(0),
             ingress_failed_rejected: AtomicU64::new(0),
@@ -700,9 +817,10 @@ impl Collector {
         }
     }
     fn state(&self) -> QualityDoctorState {
-        if self.failed.load(Ordering::Acquire) {
+        let state = self.submissions.load(Ordering::Acquire);
+        if state & FAILED != 0 {
             QualityDoctorState::Failed
-        } else if self.closed.load(Ordering::Acquire) {
+        } else if state & CLOSED != 0 {
             QualityDoctorState::Closed
         } else {
             QualityDoctorState::Running
@@ -712,56 +830,69 @@ impl Collector {
         Instant::now().saturating_duration_since(self.epoch)
     }
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.submissions.fetch_or(CLOSED, Ordering::AcqRel);
     }
     fn fail(&self) {
-        self.failed.store(true, Ordering::Release);
+        self.submissions.fetch_or(FAILED, Ordering::AcqRel);
     }
-    fn emit(&self, event: Event) -> bool {
-        if self.reject_inactive() {
+    fn enter(&self) -> Option<Submission<'_>> {
+        // Rejected work after shutdown must not keep extending the drain.
+        if self.submissions.load(Ordering::Relaxed) & STOPPED != 0 {
+            return None;
+        }
+        let previous = self.submissions.fetch_add(1, Ordering::Acquire);
+        let guard = Submission(&self.submissions);
+        (previous & STOPPED == 0).then_some(guard)
+    }
+    fn ready_to_finalize(&self) -> bool {
+        let state = self.submissions.load(Ordering::Acquire);
+        state & STOPPED != 0 && state & !STOPPED == 0
+    }
+    fn emit(&self, event: Event, on_full: impl FnOnce()) -> bool {
+        let Some(_write) = self.enter() else {
+            if self.state() == QualityDoctorState::Failed {
+                increment(&self.ingress_failed_rejected);
+            } else {
+                increment(&self.ingress_closed_rejected);
+            }
+            return false;
+        };
+        let begin = matches!(event.kind, EventKind::Begin { .. });
+        #[cfg(test)]
+        if self.inject_full.load(Ordering::Acquire) {
+            self.full(event);
+            on_full();
             return false;
         }
-        match self.ingress.try_lock() {
-            Ok(mut queue) => {
-                if self.reject_inactive() {
-                    false
-                } else if queue.len() == self.config.limits.ingress {
-                    increment(&self.ingress_queue_full_dropped);
-                    increment(&self.ingress_dropped);
-                    self.record_loss(&event, QualityDropReason::QueueFull);
-                    false
-                } else {
-                    queue.push_back(event);
-                    self.ingress_high_watermark
-                        .fetch_max(queue.len() as u64, Ordering::Relaxed);
-                    true
+        match self.ingress.push(event) {
+            Ok(()) => {
+                if begin {
+                    increment(&self.begin_enqueued);
                 }
+                self.ingress_high_watermark
+                    .fetch_max(self.ingress.len().max(1) as u64, Ordering::Relaxed);
+                true
             }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                increment(&self.ingress_lock_contended_dropped);
-                increment(&self.ingress_dropped);
-                self.record_loss(&event, QualityDropReason::LockContended);
-                false
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                self.fail();
-                increment(&self.ingress_failed_rejected);
+            Err(event) => {
+                self.full(event);
+                on_full();
                 false
             }
         }
     }
-    fn reject_inactive(&self) -> bool {
-        match self.state() {
-            QualityDoctorState::Running => false,
-            QualityDoctorState::Closed => {
-                increment(&self.ingress_closed_rejected);
-                true
+    fn full(&self, event: Event) {
+        match event.kind {
+            EventKind::Begin { .. } => increment(&self.begin_dropped),
+            EventKind::PhaseStarted { .. } | EventKind::Phase { .. } => {
+                increment(&self.phase_events_dropped)
             }
-            _ => {
-                increment(&self.ingress_failed_rejected);
-                true
-            }
+            EventKind::Result { .. } => increment(&self.result_dropped),
+            EventKind::Finish => increment(&self.finish_dropped),
+            _ => {}
         }
+        increment(&self.ingress_queue_full_dropped);
+        increment(&self.ingress_dropped);
+        self.record_loss(&event, QualityDropReason::QueueFull);
     }
     fn record_loss(&self, event: &Event, reason: QualityDropReason) {
         // A single independent try_lock, no re-enqueue, retry, allocation or wait.
@@ -780,20 +911,33 @@ impl Collector {
         // a later event batch before an earlier Begin batch.
         let mut store = match self.store.lock() {
             Ok(store) => store,
-            Err(_) => {
+            Err(mut poisoned) => {
                 self.fail();
+                // Never read a damaged report. Disconnect the senders so
+                // existing receivers can drain their own buffers and terminate.
+                poisoned.get_mut().subscribers.clear();
                 return;
             }
         };
-        let events = match self.ingress.lock() {
-            Ok(mut queue) => queue.drain(..).collect::<Vec<_>>(),
-            Err(_) => {
-                self.fail();
-                // Still publish safe counters and terminate retained observations.
-                // A poisoned queue cannot hide its rejection reason forever.
-                Vec::new()
-            }
-        };
+        let final_batch = self.ready_to_finalize();
+        self.drain_batch(&mut store, final_batch);
+        if !final_batch && self.ready_to_finalize() {
+            // Close raced with our frozen budget. One last bounded batch
+            // includes both the queued tail and this epoch's fallback facts.
+            self.drain_batch(&mut store, true);
+        }
+    }
+
+    fn drain_batch(&self, store: &mut Store, final_batch: bool) {
+        // The reader owns the drain. Freeze its budget before processing so
+        // continuous production cannot keep a snapshot call alive forever.
+        let drain = self.drain.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let budget = self.ingress.len();
+        #[cfg(all(
+            test,
+            any(feature = "http-client", feature = "ws-client", feature = "tcp-client")
+        ))]
+        tests::close_drain::after_budget();
         // Loss evidence is advisory. A poisoned summary queue cannot fail the
         // collector, erase aggregate loss, or affect any network operation.
         let loss_summaries = self
@@ -806,8 +950,11 @@ impl Collector {
         let previous_counters = store.counters.clone();
         let previous_drops = store.counters.ingress_dropped;
         store.counters.ingress_dropped = self.ingress_dropped.load(Ordering::Relaxed);
-        store.counters.ingress_lock_contended_dropped =
-            self.ingress_lock_contended_dropped.load(Ordering::Relaxed);
+        store.counters.begin_dropped = self.begin_dropped.load(Ordering::Relaxed);
+        store.counters.phase_events_dropped = self.phase_events_dropped.load(Ordering::Relaxed);
+        store.counters.result_dropped = self.result_dropped.load(Ordering::Relaxed);
+        store.counters.finish_dropped = self.finish_dropped.load(Ordering::Relaxed);
+        store.counters.unfinished_on_drop = self.unfinished_on_drop.load(Ordering::Relaxed);
         store.counters.ingress_queue_full_dropped =
             self.ingress_queue_full_dropped.load(Ordering::Relaxed);
         store.counters.ingress_closed_rejected =
@@ -823,7 +970,11 @@ impl Collector {
             self.active_capacity_skipped.load(Ordering::Relaxed);
         store.counters.saturated |= [
             store.counters.ingress_dropped,
-            store.counters.ingress_lock_contended_dropped,
+            store.counters.begin_dropped,
+            store.counters.phase_events_dropped,
+            store.counters.result_dropped,
+            store.counters.finish_dropped,
+            store.counters.unfinished_on_drop,
             store.counters.ingress_queue_full_dropped,
             store.counters.ingress_closed_rejected,
             store.counters.ingress_failed_rejected,
@@ -841,48 +992,26 @@ impl Collector {
             .counters
             .ingress_dropped
             .saturating_sub(previous_drops);
-        // Counters are sampled after draining ingress. An accepted Begin can
-        // therefore remain in the next batch while a later loss is already
-        // counted here, even if its best-effort summary was also lost. Carry
-        // this gap across exactly one drain so that Begin cannot look complete.
-        store.batch_gap = new_drops != 0 || store.carry_gap;
-        store.carry_gap = new_drops != 0;
-        let mut updated = Vec::with_capacity(
-            events
-                .len()
-                .min(self.config.limits.active + self.config.limits.history),
-        );
+        let mut updated =
+            Vec::with_capacity(budget.min(self.config.limits.active + self.config.limits.history));
         if new_drops != 0 {
             store.revision();
-            let affected = store
-                .records
-                .iter()
-                .filter(|(_, report)| {
-                    report.state == QualityObservationState::InProgress
-                        && !report.possibly_incomplete
-                })
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>();
-            for id in affected {
-                let revision = store.revision();
-                if let Some(report) = store.records.get_mut(&id) {
-                    report.possibly_incomplete = true;
-                    report.revision = revision;
-                }
-                updated.push(id);
-            }
-            store.publish(QualityUpdate::Gap(QualityGap {
+            store.broadcast(QualityUpdate::Gap(QualityGap {
                 scope: QualityGapScope::Ingress,
                 dropped: new_drops,
             }));
         }
-        let had_events = !events.is_empty();
-        for event in events {
+        let had_events = budget > 0;
+        for _ in 0..budget {
+            let Some(event) = self.ingress.pop() else {
+                break;
+            };
             let id = event.reference.id;
             if store.apply(event, &self.config) && !updated.contains(&id) {
                 updated.push(id);
             }
         }
+        store.reconcile(drain, &mut updated);
         for summary in loss_summaries {
             let id = summary.reference.id;
             let revision = store.revision();
@@ -907,8 +1036,19 @@ impl Collector {
         if previous_loss_count != store.recent_drops.len() {
             store.revision();
         }
+        while store.pending.len() > self.config.limits.active {
+            let Some(old) = store
+                .order
+                .iter()
+                .copied()
+                .find(|id| store.pending.contains_key(id))
+            else {
+                break;
+            };
+            store.evict(old, &self.config);
+        }
         store.expire(now, &self.config, &mut updated);
-        if self.state() != QualityDoctorState::Running {
+        if final_batch {
             if !store.closed {
                 store.revision();
             }
@@ -922,6 +1062,7 @@ impl Collector {
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
             for id in closing {
+                store.pending.remove(&id);
                 let revision = store.revision();
                 if let Some(report) = store.records.get_mut(&id) {
                     report.state = QualityObservationState::OwnerClosed;
@@ -934,19 +1075,12 @@ impl Collector {
                     updated.push(id);
                 }
             }
-        }
-        if self.state() != QualityDoctorState::Running {
             store.enforce_history(&self.config);
         }
         let had_updates = !updated.is_empty();
-        for id in updated {
-            if let Some(report) = store.records.get(&id) {
-                let update = if report.state == QualityObservationState::InProgress {
-                    QualityUpdate::ReportUpdated(Arc::new(report.clone()))
-                } else {
-                    QualityUpdate::ReportCompleted(Arc::new(report.clone()))
-                };
-                store.publish(update);
+        if !store.subscribers.is_empty() {
+            for id in updated {
+                store.publish_report(id);
             }
         }
         let snapshot_subscribers = store
@@ -969,20 +1103,12 @@ impl Collector {
             let snapshot = Arc::new(snapshot);
             if let Some(sub) = store.subscribers.iter_mut().find(|sub| sub.id == id) {
                 let dropped = sub.send(QualityUpdate::SnapshotUpdated(snapshot));
-                let Store { counters, .. } = &mut *store;
-                add(
-                    &mut counters.subscriber_dropped,
-                    dropped,
-                    &mut counters.saturated,
-                );
-                if dropped != 0 {
-                    store.revision();
-                }
+                store.record_subscriber_drops(dropped);
             }
         }
-        if self.state() != QualityDoctorState::Running && !store.closed {
+        if final_batch && !store.closed {
             store.closed = true;
-            store.publish(QualityUpdate::Closed);
+            store.broadcast(QualityUpdate::Closed);
             store.subscribers.clear();
         }
     }
@@ -1007,6 +1133,7 @@ impl Store {
             return;
         }
         self.revision();
+        self.pending.remove(&id);
         self.order.retain(|value| *value != id);
         if self.tombstones.len() == config.limits.history {
             self.tombstones.pop_front();
@@ -1021,6 +1148,7 @@ impl Store {
     fn apply(&mut self, event: Event, config: &QualityDoctorConfig) -> bool {
         let id = event.reference.id;
         if let EventKind::Begin {
+            lifecycle,
             protocol,
             client_id,
         } = event.kind
@@ -1028,20 +1156,10 @@ impl Store {
             if self.records.contains_key(&id) || self.tombstones.contains(&id) {
                 return false;
             }
-            let active = self
-                .records
-                .values()
-                .filter(|report| report.state == QualityObservationState::InProgress)
-                .count();
-            if active >= config.limits.active {
-                if let Some(old) = self.order.iter().copied().find(|id| {
-                    self.records
-                        .get(id)
-                        .is_some_and(|report| report.state == QualityObservationState::InProgress)
-                }) {
-                    self.evict(old, config);
-                }
-            }
+            // Entries created and completed in one batch can temporarily
+            // exceed the live-probe limit. Reconcile their terminal facts
+            // before applying the active history limit.
+            self.pending.insert(id, lifecycle.clone());
             let revision = self.revision();
             self.records.insert(
                 id,
@@ -1058,6 +1176,10 @@ impl Store {
                     http_status: None,
                     http_version: None,
                     heartbeat_schedule_delay: None,
+                    #[cfg(feature = "tcp-client")]
+                    tcp_priority: None,
+                    #[cfg(feature = "tcp-client")]
+                    tcp_replay_safety: None,
                     failure: None,
                     state: QualityObservationState::InProgress,
                     detail: if config.mode == QualityMode::Basic {
@@ -1072,13 +1194,7 @@ impl Store {
                     associations: QualityAssociations::default(),
                     bytes: 0,
                     phase_overflow: 0,
-                    // Ingress and loss summaries are drained independently. A
-                    // summary may arrive one drain before its accepted Begin.
-                    possibly_incomplete: self.batch_gap
-                        || self
-                            .recent_drops
-                            .iter()
-                            .any(|summary| summary.reference == event.reference),
+                    possibly_incomplete: lifecycle.lost.load(Ordering::Acquire),
                     counters_saturated: false,
                 },
             );
@@ -1125,7 +1241,7 @@ impl Store {
                         start: event.at,
                         end: None,
                         state: QualityPhaseState::Running,
-                        associations: fields,
+                        associations: fields.decode(),
                         start_observed: true,
                     });
                 } else {
@@ -1157,7 +1273,7 @@ impl Store {
                                 start,
                                 end: Some(event.at),
                                 state: QualityPhaseState::Ended,
-                                associations: fields.clone(),
+                                associations: fields.decode(),
                                 start_observed: false,
                             });
                         }
@@ -1169,7 +1285,7 @@ impl Store {
                         kind: phase,
                         start: started.unwrap_or(event.at),
                         end: started.map(|_| event.at),
-                        associations: fields,
+                        associations: fields.decode(),
                     });
                 } else {
                     add(
@@ -1203,13 +1319,22 @@ impl Store {
                 Association::Operation => report.associations.operation = Some(value),
             },
             EventKind::Parent(value) => report.associations.parent = Some(value),
+            #[cfg(feature = "tcp-client")]
+            EventKind::TcpSendOptions(priority, replay) => {
+                report.tcp_priority = Some(priority);
+                report.tcp_replay_safety = replay;
+            }
             #[cfg(feature = "http-client")]
             EventKind::HttpVersion(version) => report.http_version = Some(version),
-            #[cfg(feature = "ws-client")]
+            #[cfg(any(feature = "ws-client", feature = "tcp-client"))]
             EventKind::HeartbeatScheduleDelay(delay) => {
                 report.heartbeat_schedule_delay = Some(delay)
             }
             EventKind::Finish => {
+                if let Some(life) = self.pending.remove(&id) {
+                    restore_selection(report, &life, &mut self.counters);
+                    report.possibly_incomplete |= life.lost.load(Ordering::Acquire);
+                }
                 close_phase_activity(report, QualityPhaseState::ReportCompleted);
                 report.state = QualityObservationState::Completed;
                 report.finished = Some(event.at);
@@ -1217,17 +1342,13 @@ impl Store {
                     matches!(report.outcome, None | Some(QualityOutcome::Unknown));
             }
         }
-        self.enforce_history(config);
+        if report.state != QualityObservationState::InProgress {
+            self.enforce_history(config);
+        }
         true
     }
     fn enforce_history(&mut self, config: &QualityDoctorConfig) {
-        while self
-            .records
-            .values()
-            .filter(|report| report.state != QualityObservationState::InProgress)
-            .count()
-            > config.limits.history
-        {
+        while self.records.len().saturating_sub(self.pending.len()) > config.limits.history {
             if let Some(old) = self.order.iter().copied().find(|id| {
                 self.records
                     .get(id)
@@ -1245,6 +1366,10 @@ impl Store {
             .iter()
             .filter(|(_, report)| {
                 now.saturating_sub(report.finished.unwrap_or(report.started)) >= config.limits.ttl
+                    && !self
+                        .pending
+                        .get(&report.reference.id)
+                        .is_some_and(|life| life.finished.load(Ordering::Acquire))
             })
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
@@ -1256,6 +1381,12 @@ impl Store {
             {
                 let revision = self.revision();
                 if let Some(report) = self.records.get_mut(&id) {
+                    self.pending.remove(&id);
+                    add(
+                        &mut self.counters.expired_without_finish,
+                        1,
+                        &mut self.counters.saturated,
+                    );
                     report.state = QualityObservationState::Expired;
                     close_phase_activity(report, QualityPhaseState::ReportExpired);
                     report.finished = Some(now);
@@ -1276,23 +1407,50 @@ impl Store {
         }
         self.enforce_history(config);
     }
-    fn publish(&mut self, update: QualityUpdate) {
-        let report = match &update {
-            QualityUpdate::ReportUpdated(report) | QualityUpdate::ReportCompleted(report) => {
-                Some(report)
-            }
-            _ => None,
+    fn publish_report(&mut self, id: u64) {
+        let Some(report) = self.records.get(&id) else {
+            return;
         };
+        // Only the first live match needs an owned snapshot. Every receiver
+        // of this revision shares it, independent of later store mutations.
+        let mut update = None;
         let mut dropped = 0u64;
-        self.subscribers.retain_mut(|subscriber| {
-            if subscriber.sender.is_closed() {
+        self.subscribers.retain_mut(|sub| {
+            if sub.sender.is_closed() {
                 return false;
             }
-            if report.is_none_or(|report| subscriber.options.query.matches(report)) {
-                dropped = dropped.saturating_add(subscriber.send(update.clone()));
+            if sub.options.query.matches(report) {
+                let shared = update.get_or_insert_with(|| {
+                    #[cfg(test)]
+                    {
+                        self.report_copies += 1;
+                    }
+                    let copy = Arc::new(report.clone());
+                    if report.state == QualityObservationState::InProgress {
+                        QualityUpdate::ReportUpdated(copy)
+                    } else {
+                        QualityUpdate::ReportCompleted(copy)
+                    }
+                });
+                dropped = dropped.saturating_add(sub.send(shared.clone()));
             }
             true
         });
+        self.record_subscriber_drops(dropped);
+    }
+    // Ingress gaps and owner closure reach every subscriber regardless of filter.
+    fn broadcast(&mut self, update: QualityUpdate) {
+        let mut dropped = 0u64;
+        self.subscribers.retain_mut(|sub| {
+            if sub.sender.is_closed() {
+                return false;
+            }
+            dropped = dropped.saturating_add(sub.send(update.clone()));
+            true
+        });
+        self.record_subscriber_drops(dropped);
+    }
+    fn record_subscriber_drops(&mut self, dropped: u64) {
         add(
             &mut self.counters.subscriber_dropped,
             dropped,
@@ -1442,7 +1600,10 @@ impl Store {
 }
 impl Subscriber {
     fn send(&mut self, update: QualityUpdate) -> u64 {
-        if self.dropped != 0 {
+        // A Gap would occupy the only slot and cause the next update to
+        // generate yet another Gap. Single-slot readers take the loss count
+        // alongside the buffered item instead.
+        if self.options.capacity > 1 && self.dropped != 0 {
             if self
                 .sender
                 .try_send(QualityUpdate::Gap(QualityGap {
@@ -1580,8 +1741,10 @@ impl QualityDoctor {
     /// notifications contain aggregates and counters with empty report, finding,
     /// and recent-drop lists; use [`Self::snapshot`] to retrieve those lists.
     /// Capacity counts queued notifications. Overflow drops new notifications
-    /// and a later successful publication attempts to report a subscription gap;
-    /// delivery of every update, including the final `Closed`, is not guaranteed.
+    /// and accumulates a best-effort subscription gap. With one slot, the
+    /// receiver returns that gap after the buffered update, without consuming
+    /// the slot needed for the next report. Delivery of every update, including
+    /// the final `Closed`, is not guaranteed.
     ///
     /// The returned subscription retains diagnostic storage, not its network
     /// owner. Dropping it or calling [`QualitySubscription::unsubscribe`] removes
@@ -1648,6 +1811,7 @@ impl QualityDoctor {
                 receiver,
                 id,
                 unsubscribed: false,
+                pending_gap: 0,
                 poll_interval,
             },
         })
@@ -1674,7 +1838,33 @@ pub(crate) struct SubscriptionInner {
     receiver: mpsc::Receiver<QualityUpdate>,
     id: u64,
     unsubscribed: bool,
+    pending_gap: u64,
     poll_interval: Duration,
+}
+impl SubscriptionInner {
+    fn next_update(&mut self) -> Result<QualityUpdate, mpsc::error::TryRecvError> {
+        if self.pending_gap != 0 {
+            return Ok(QualityUpdate::Gap(QualityGap {
+                scope: QualityGapScope::Subscription,
+                dropped: std::mem::take(&mut self.pending_gap),
+            }));
+        }
+        self.collector.drive();
+        if self.receiver.max_capacity() != 1 {
+            return self.receiver.try_recv();
+        }
+        // Serialize taking the sole item and its following loss count with
+        // publication. Only a counter is deferred, never an extra report.
+        let mut store = self.collector.store.lock().ok();
+        let update = self.receiver.try_recv()?;
+        if let Some(sub) = store
+            .as_mut()
+            .and_then(|s| s.subscribers.iter_mut().find(|s| s.id == self.id))
+        {
+            self.pending_gap = std::mem::take(&mut sub.dropped);
+        }
+        Ok(update)
+    }
 }
 impl QualitySubscription {
     /// Drives collection and returns the next queued update without waiting for one.
@@ -1694,8 +1884,7 @@ impl QualitySubscription {
         if self.inner.unsubscribed {
             return Err(QualityTryRecvError::Closed);
         }
-        self.inner.collector.drive();
-        self.inner.receiver.try_recv().map_err(|error| match error {
+        self.inner.next_update().map_err(|error| match error {
             mpsc::error::TryRecvError::Empty => QualityTryRecvError::Empty,
             mpsc::error::TryRecvError::Disconnected => QualityTryRecvError::Closed,
         })
@@ -1728,8 +1917,7 @@ impl QualitySubscription {
             return Ok(None);
         }
         loop {
-            self.inner.collector.drive();
-            match self.inner.receiver.try_recv() {
+            match self.inner.next_update() {
                 Ok(update) => return Ok(Some(update)),
                 Err(mpsc::error::TryRecvError::Disconnected) => return Ok(None),
                 Err(mpsc::error::TryRecvError::Empty) => {}
@@ -1775,10 +1963,15 @@ impl Drop for QualitySubscription {
 
 fn capabilities(config: &QualityDoctorConfig) -> QualityCapabilities {
     let mut phases = Vec::new();
-    for protocol in [QualityProtocol::Http, QualityProtocol::WebSocket] {
+    for protocol in [
+        QualityProtocol::Http,
+        QualityProtocol::WebSocket,
+        QualityProtocol::Tcp,
+    ] {
         let compiled = match protocol {
             QualityProtocol::Http => cfg!(feature = "http-client"),
             QualityProtocol::WebSocket => cfg!(feature = "ws-client"),
+            QualityProtocol::Tcp => cfg!(feature = "tcp-client"),
         };
         for phase in [
             PhaseKind::Admission,
@@ -1818,6 +2011,7 @@ fn capabilities(config: &QualityDoctorConfig) -> QualityCapabilities {
             PhaseKind::WebSocketUpgrade,
             PhaseKind::SinkReadiness,
             PhaseKind::StartSend,
+            PhaseKind::Write,
             PhaseKind::Flush,
             PhaseKind::Written,
             PhaseKind::ResponseMatched,
@@ -1831,7 +2025,11 @@ fn capabilities(config: &QualityDoctorConfig) -> QualityCapabilities {
             PhaseKind::PayloadReceived,
             PhaseKind::ResponseRouting,
         ] {
-            let (level, reason) = if !compiled {
+            let (level, reason) = if !compiled
+                || (protocol == QualityProtocol::Tcp
+                    && phase == PhaseKind::Tls
+                    && !cfg!(feature = "tcp-client-tls"))
+            {
                 (
                     QualityCapabilityLevel::Unsupported,
                     QualityCapabilityReason::FeatureNotCompiled,
@@ -1929,6 +2127,32 @@ fn instrumented(protocol: QualityProtocol, phase: PhaseKind) -> bool {
                 | PhaseKind::ResponseHeaders
                 | PhaseKind::ResponseQueue
                 | PhaseKind::WorkerStarted
+        ),
+        QualityProtocol::Tcp => matches!(
+            phase,
+            PhaseKind::Admission
+                | PhaseKind::QueueWait
+                | PhaseKind::Published
+                | PhaseKind::Dequeued
+                | PhaseKind::Dns
+                | PhaseKind::TcpConnect
+                | PhaseKind::TcpCandidate
+                | PhaseKind::Tls
+                | PhaseKind::ConnectionAdmission
+                | PhaseKind::Provider
+                | PhaseKind::Write
+                | PhaseKind::StartSend
+                | PhaseKind::Flush
+                | PhaseKind::Written
+                | PhaseKind::Backoff
+                | PhaseKind::Requeue
+                | PhaseKind::Heartbeat
+                | PhaseKind::HeartbeatObserved
+                | PhaseKind::HeartbeatWriteStarted
+                | PhaseKind::ResponseWait
+                | PhaseKind::ResponseMatched
+                | PhaseKind::PayloadReceived
+                | PhaseKind::ResponseRouting
         ),
         QualityProtocol::WebSocket => matches!(
             phase,

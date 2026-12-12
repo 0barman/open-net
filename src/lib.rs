@@ -1,6 +1,17 @@
+//! Asynchronous networking clients for native applications.
+#![cfg_attr(
+    feature = "tcp-client",
+    doc = "Use [`tcp`] for raw connections and [managed sessions](tcp::TcpSession) (`tcp-client`)."
+)]
+#![cfg_attr(
+    feature = "tcp-client-tls",
+    doc = "Enable `tcp-client-tls` for [authenticated TLS connections](tcp::TcpClient::connect_tls)."
+)]
+
 // Keep shared implementation sources in libs/common while shipping one crate.
 #[path = "../libs/common/src/mod.rs"]
 pub(crate) mod common;
+pub(crate) use common::log::log_def::{internal_log, location, log_e, log_r, log_s, log_t};
 
 // Share validated retry logic across transports while publishing one crate.
 #[path = "../libs/retry/src/mod.rs"]
@@ -27,7 +38,13 @@ pub(crate) mod module;
 // Keep existing import paths as re-exports of the canonical API modules.
 #[cfg(feature = "quality-doctor")]
 pub use api::quality;
-#[cfg(any(feature = "ws-client", feature = "http-client"))]
+#[cfg(feature = "tcp-client")]
+pub use api::tcp;
+#[cfg(any(
+    feature = "ws-client",
+    feature = "http-client",
+    feature = "tcp-client-tls"
+))]
 pub use api::tls;
 pub use api::{config, error, network, retry, subscription};
 #[cfg(feature = "net-status")]
@@ -50,12 +67,6 @@ pub use async_trait::async_trait;
 #[cfg(feature = "ws-client")]
 pub(crate) use network::{NetworkConfig, NetworkStatusPolicy, ProxyConfig};
 
-// Exported macros must resolve their helpers from downstream crates.
+// The public JSON formatting macros use the SDK's serde_json dependency.
 #[doc(hidden)]
 pub use serde_json as __serde_json;
-
-#[doc(hidden)]
-pub mod __log {
-    pub use crate::common::log::log_def::on_log;
-    pub use crate::common::log::summary::error as error_summary;
-}

@@ -997,10 +997,12 @@ async fn fixture_drop_joins_pending_header_readers() -> TestResult {
         "Drop did not join every worker",
     )?;
     let mut byte = [0];
-    check(
-        tokio::time::timeout(Duration::from_secs(1), partial.read(&mut byte)).await?? == 0,
-        "Drop left the pending socket open",
-    )
+    // Closing a socket with unread request bytes can reset the peer.
+    match tokio::time::timeout(Duration::from_secs(1), partial.read(&mut byte)).await? {
+        Ok(count) => check(count == 0, "Drop returned unexpected data"),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[test]

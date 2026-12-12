@@ -291,9 +291,30 @@ impl WebSocketClient {
         options: impl Into<ConnectOptions>,
         journal: Option<JournalOptions>,
     ) -> Result<Session> {
+        self.start_session_with_upgrade_retry_statuses(options, journal, &[])
+            .await
+    }
+
+    /// Starts a session with additional retryable HTTP statuses for origin WebSocket upgrades.
+    ///
+    /// The session copies `extra_statuses` for the initial handshake and all subsequent
+    /// reconnections. An empty slice uses the default classification (408, 429, and 5xx
+    /// for HTTP rejections). Proxy CONNECT and other failure stages keep their own
+    /// classifications. The reconnect policy, budgets and cancellation still apply.
+    ///
+    /// Admission, journal setup, and the returned handle follow [`Self::start_session`].
+    /// Retrying reuses the session URL, including any credentials in its query string.
+    pub async fn start_session_with_upgrade_retry_statuses(
+        &self,
+        options: impl Into<ConnectOptions>,
+        journal: Option<JournalOptions>,
+        extra_statuses: &[crate::StatusCode],
+    ) -> Result<Session> {
         let options = options.into();
         crate::log_s!(LogType::WSC; "start_session", "options|journal", format!("{:?}", options), format!("{:?}", journal));
-        self.inner.start_session(options, journal).await
+        self.inner
+            .start_session(options, journal, extra_statuses)
+            .await
     }
 
     /// Determine whether the client has received a shutdown request.

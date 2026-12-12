@@ -9,13 +9,13 @@ use std::sync::{
 use tokio::sync::mpsc;
 use v2::*;
 fn listen(
-    prefix: &'static str,
+    tag: &'static str,
     types: &[LogType],
 ) -> TestResult<(LogSubscription, mpsc::UnboundedReceiver<LogInfo>)> {
     let (tx, rx) = mpsc::unbounded_channel();
     let subscription = OpenNetLogger::register_log_listener(
         Box::new(move |log| {
-            if log.tag.contains(prefix) {
+            if log.tag == tag {
                 let _ = tx.send(log);
             }
         }),
@@ -33,25 +33,19 @@ async fn independent_log_subscriptions_filter_replace_and_release_by_owner() -> 
     let net = OpenNet::new()?;
     let a = net.create_ws_client("logging-a").await?;
     let b = net.create_ws_client("logging-b").await?;
-    let (first, mut a_rx) = listen("module_filter_probe", &[LogType::Common, LogType::WSC])?;
-    let (second, mut b_rx) = listen("module_filter_probe", &[LogType::Common, LogType::WSC])?;
-    open_net::log_t!(LogType::HTTP;"module_filter_probe");
-    open_net::log_t!(LogType::Engine;"module_filter_probe");
-    open_net::log_t!(LogType::Common;"module_filter_probe");
-    open_net::log_t!(LogType::WSC;"module_filter_probe");
+    let tag = "destroy_ws_client_if_exists";
+    let (first, mut a_rx) = listen(tag, &[LogType::WSC])?;
+    let (second, mut b_rx) = listen(tag, &[LogType::Engine, LogType::WSC])?;
+    let (engine, mut engine_rx) = listen(tag, &[LogType::Engine])?;
+    net.destroy_ws_client_if_exists("missing").await?;
     for rx in [&mut a_rx, &mut b_rx] {
-        check(next(rx).await?.log_type == LogType::Common, "origin filter")?;
-        check(
-            next(rx).await?.log_type == LogType::WSC,
-            "second allowed origin",
-        )?;
-        check(rx.try_recv().is_err(), "excluded module delivered")?;
+        check(next(rx).await?.log_type == LogType::WSC, "origin filter")?;
     }
     drop(first);
-    let (replacement, mut replaced) = listen("module_filter_probe", &[LogType::WSC])?;
-    open_net::log_s!(LogType::WSC;"module_filter_probe");
+    let (replacement, mut replaced) = listen(tag, &[LogType::WSC])?;
+    net.destroy_ws_client_if_exists("missing").await?;
     check(
-        next(&mut replaced).await?.level == LogLevel::Debug,
+        next(&mut replaced).await?.level == LogLevel::Info,
         "replacement log level",
     )?;
     next(&mut b_rx).await?;
@@ -61,10 +55,14 @@ async fn independent_log_subscriptions_filter_replace_and_release_by_owner() -> 
     )?;
     a.shutdown().await?;
     b.shutdown().await?;
-    // V2 logging is independently owned; closing clients does not drop subscriptions.
-    open_net::log_t!(LogType::WSC;"module_filter_probe");
+    net.destroy_ws_client_if_exists("logging-a").await?;
     next(&mut replaced).await?;
     next(&mut b_rx).await?;
+    drop(engine);
+    check(
+        bounded(engine_rx.recv()).await?.is_none(),
+        "excluded module delivered",
+    )?;
     drop(replacement);
     drop(second);
     check(
@@ -75,26 +73,12 @@ async fn independent_log_subscriptions_filter_replace_and_release_by_owner() -> 
 }
 #[tokio::test]
 async fn public_listener_observes_entry_arguments_and_v2_api_error() -> TestResult {
-    let (_subscription, mut rx) = listen("argument_probe", &[LogType::WSC])?;
-    open_net::log_t!(LogType::WSC;"argument_probe","a1|b1",7,"text");
-    let log = next(&mut rx).await?;
-    check(
-        log.level == LogLevel::Info
-            && log.log_type == LogType::WSC
-            && log.tag == "argument_probe"
-            && log.location.contains("log_integration.rs:")
-            && log.create_time > 0,
-        "log metadata",
-    )?;
-    check(
-        serde_json::from_str::<serde_json::Value>(&log.content)?
-            == serde_json::json!({"a1":7,"b1":"text"}),
-        "log arguments",
-    )?;
     let net = OpenNet::new()?;
-    let (_entry, mut api) = listen("create_ws_client", &[LogType::WSC])?;
+    let (_entry, mut api) = listen("get_or_create_ws_client_with_config", &[LogType::WSC])?;
+    let config = open_net::ws::WebSocketClientConfig::default();
+    let expected = serde_json::json!({ "config": format!("{config:?}") });
     let failure = net
-        .create_ws_client(" ")
+        .get_or_create_ws_client_with_config(" ", config)
         .await
         .err()
         .ok_or("invalid name accepted")?;
@@ -102,20 +86,31 @@ async fn public_listener_observes_entry_arguments_and_v2_api_error() -> TestResu
         failure.kind() == open_net::error::ErrorKind::InvalidInput,
         "API classification",
     )?;
-    let mut saw_entry = false;
-    loop {
-        let record = next(&mut api).await?;
-        saw_entry |= record.level == LogLevel::Info;
-        if record.level == LogLevel::Error && record.content.contains("InvalidInput") {
-            check(saw_entry, "API failure preceded entry log")?;
-            break;
-        }
-    }
+    let entry = next(&mut api).await?;
+    check(
+        entry.level == LogLevel::Info
+            && entry.log_type == LogType::WSC
+            && entry.location.contains("open_net.rs:")
+            && entry.create_time > 0,
+        "entry metadata",
+    )?;
+    check(
+        serde_json::from_str::<serde_json::Value>(&entry.content)? == expected,
+        "entry arguments",
+    )?;
+    let error = next(&mut api).await?;
+    check(
+        error.level == LogLevel::Error
+            && serde_json::from_str::<serde_json::Value>(&error.content)?["error_kind"]
+                == "InvalidInput",
+        "API failure follows entry log",
+    )?;
     Ok(())
 }
 #[tokio::test]
 async fn listener_can_query_and_unsubscribe_itself_without_feedback_or_runtime() -> TestResult {
-    let net = OpenNet::new()?;
+    let net = Arc::new(OpenNet::new()?);
+    let callback_net = Arc::clone(&net);
     let client = net.create_ws_client("log-reentry").await?;
     let held: Arc<Mutex<Option<LogSubscription>>> = Arc::default();
     let capture = held.clone();
@@ -124,14 +119,14 @@ async fn listener_can_query_and_unsubscribe_itself_without_feedback_or_runtime()
     let (tx, mut rx) = mpsc::unbounded_channel();
     let subscription = OpenNetLogger::register_log_listener(
         Box::new(move |log| {
-            if !log.tag.contains("reentry_probe") {
+            if log.tag != "get_ws_client" || !log.location.contains("open_net.rs:") {
                 return;
             }
             counter.fetch_add(1, Ordering::SeqCst);
             let outside = tokio::runtime::Handle::try_current().is_err();
             let _ = client.id();
             let _ = client.is_shutdown();
-            open_net::log_t!(LogType::WSC;"reentry_probe");
+            let _ = callback_net.get_ws_client("log-reentry");
             if let Ok(mut own) = capture.lock() {
                 drop(own.take());
             }
@@ -140,7 +135,7 @@ async fn listener_can_query_and_unsubscribe_itself_without_feedback_or_runtime()
         &[LogType::WSC],
     )?;
     *held.lock().map_err(|_| "subscription lock")? = Some(subscription);
-    open_net::log_t!(LogType::WSC;"reentry_probe");
+    net.get_ws_client("log-reentry")?;
     check(
         bounded(rx.recv()).await? == Some(true),
         "log callback runtime/reentry",
@@ -165,14 +160,18 @@ async fn blocked_log_callback_does_not_block_network_io_or_shutdown() -> TestRes
     let (tx, mut rx) = mpsc::unbounded_channel();
     let subscription = OpenNetLogger::register_log_listener(
         Box::new(move |log| {
-            if log.tag.contains("slow_network_probe") {
+            if log.tag == "ws.write.send_data_frame_with_phase" {
                 let _ = tx.send(());
                 gate.wait();
             }
         }),
         &[LogType::WSC],
     )?;
-    open_net::log_t!(LogType::WSC;"slow_network_probe");
+    bounded(session.sender().send("first")).await??;
+    check(
+        matches!(peer.next().await?, tokio_tungstenite::tungstenite::Message::Text(v) if v == "first"),
+        "initial write",
+    )?;
     bounded(rx.recv()).await?;
     session.sender().send("roundtrip").await?;
     check(

@@ -109,6 +109,7 @@ pub(crate) fn unconnected(
         tasks,
         routing,
         &crate::ws::ReconnectPolicy::default(),
+        Vec::new(),
         PriorityWriteQueue::new(
             config.queues.normal.max_items,
             config.queues.normal.max_bytes,

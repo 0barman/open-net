@@ -83,7 +83,10 @@ impl Peer {
                     Message::Text(text) => frames_tx.send(Message::Text(text))?,
                     Message::Binary(body) => frames_tx.send(Message::Binary(body))?,
                     Message::Ping(_) => socket.flush().await?,
-                    Message::Close(_) => return Ok(()),
+                    Message::Close(_) => {
+                        socket.flush().await?;
+                        return Ok(());
+                    }
                     _ => {}
                 }
             }

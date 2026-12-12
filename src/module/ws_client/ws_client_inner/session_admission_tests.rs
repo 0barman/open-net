@@ -11,7 +11,7 @@ async fn worker_channel_loss_finishes_session_and_rejects_reuse() -> TestResult 
     let (inner, worker) = super::super::test_support::new_inner(WebSocketClientConfig::default())?;
     drop(worker);
     let result =
-        fixture::bounded(inner.start_session(ConnectOptions::new("ws://127.0.0.1:9"), None))
+        fixture::bounded(inner.start_session(ConnectOptions::new("ws://127.0.0.1:9"), None, &[]))
             .await?;
     check_eq!(
         result.err().map(|e| e.kind()),
@@ -29,7 +29,7 @@ async fn worker_channel_loss_finishes_session_and_rejects_reuse() -> TestResult 
 async fn invalid_options_are_rejected_before_session_identity_allocation() -> TestResult {
     let (inner, _worker) = super::super::test_support::new_inner(WebSocketClientConfig::default())?;
     check!(inner
-        .start_session(ConnectOptions::new("not-a-websocket-url"), None)
+        .start_session(ConnectOptions::new("not-a-websocket-url"), None, &[])
         .await
         .is_err())?;
     check_eq!(
@@ -41,7 +41,7 @@ async fn invalid_options_are_rejected_before_session_identity_allocation() -> Te
     inner.request_shutdown();
     check_eq!(
         inner
-            .start_session(ConnectOptions::new("ws://127.0.0.1:9"), None)
+            .start_session(ConnectOptions::new("ws://127.0.0.1:9"), None, &[])
             .await
             .err()
             .map(|e| e.kind()),

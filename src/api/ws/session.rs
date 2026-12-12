@@ -1,8 +1,9 @@
 use super::{
     ApplicationHeartbeatConfig, ApplicationHeartbeatHandle, ClientId, CloseFrame, ConnectionEvent,
-    ConnectionEvents, ConnectionInfo, ConnectionJournal, ConnectionSnapshot, IncomingMessage,
-    MessageReceiver, ReceiveOptions, RequestClient, ResponseResolver, ResponseRouting, Sender,
-    SessionEnd, SessionId, TaskEvent, TaskEventOptions, TaskEvents,
+    ConnectionEvents, ConnectionInfo, ConnectionJournal, ConnectionSnapshot,
+    FreshnessHeartbeatConfig, FreshnessHeartbeatHandle, IncomingMessage, MessageReceiver,
+    ReceiveOptions, RequestClient, ResponseResolver, ResponseRouting, Sender, SessionEnd,
+    SessionId, TaskEvent, TaskEventOptions, TaskEvents,
 };
 use crate::error::{ErrorKind, ReceiveError};
 use crate::module::ws_client::{session_runtime::SessionRuntime, ws_client_inner::WSClientInner};
@@ -112,6 +113,20 @@ impl Session {
         config: ApplicationHeartbeatConfig,
     ) -> Result<ApplicationHeartbeatHandle> {
         self.start_heartbeat(config, None)
+    }
+    /// Starts periodic business probes and continuously observes matching application messages.
+    ///
+    /// Each established connection gets an immediate probe. Further probes follow the interval
+    /// independently of replies. Consume the initial inbox first (or select
+    /// [`InitialMessages::DiscardUnmatched`](super::InitialMessages)) to allow the matcher's
+    /// dedicated bounded subscription. Keep the handle alive while monitoring the session.
+    /// Invalid configurations and subscription admission errors are returned here. Call
+    /// [`FreshnessHeartbeatHandle::next_tick`] to observe worker or callback setup failures.
+    pub fn start_freshness_heartbeat(
+        &self,
+        config: FreshnessHeartbeatConfig,
+    ) -> Result<FreshnessHeartbeatHandle> {
+        FreshnessHeartbeatHandle::start(self, config)
     }
     /// Starts a heartbeat that requests session recovery after consecutive response
     /// timeouts on the same physical connection. A successful local write starts
@@ -262,6 +277,13 @@ impl Session {
         requested
     }
     /// Gracefully closes the session using the protocol's default close frame.
+    ///
+    /// On an established connection, this waits for the peer's Close frame.
+    /// A successful local handshake records the reply in
+    /// [`ConnectionEnd::peer_close`](super::ConnectionEnd::peer_close).
+    /// If the peer stays silent, the close fails with [`ErrorKind::TimedOut`]
+    /// at the Close stage. A transport failure before the reply also ends the
+    /// handshake with an error. Use [`Self::cancel`] to abandon the session.
     pub async fn close(&self) -> Result<SessionEnd> {
         crate::log_t!(crate::LogType::WSC; "ws.session.close",
             "client_id|session_id|with_frame", self.client_id().as_u64(), self.id().as_u64(), false);
@@ -269,8 +291,11 @@ impl Session {
     }
     /// Gracefully closes the session with an application-supplied close frame.
     ///
-    /// The returned value describes session termination; it does not guarantee
-    /// that a peer has processed the close frame.
+    /// This shares the handshake and terminal result of [`Self::close`].
+    /// When the session initiates the handshake, the first request sets the
+    /// outgoing frame and deadline. Concurrent callers wait for the same
+    /// terminal result. Applications that need to confirm delivery of a
+    /// business message should obtain its acknowledgment before closing.
     pub async fn close_with(&self, frame: CloseFrame) -> Result<SessionEnd> {
         crate::log_t!(crate::LogType::WSC; "ws.session.close_with",
             "client_id|session_id|with_frame|close_code", self.client_id().as_u64(), self.id().as_u64(), true, frame.code());

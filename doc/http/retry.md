@@ -3,12 +3,9 @@
 Required features: `http-client`. Retry support has no additional feature and
 ships in the `open-net` crate. See [shared schedules and observations](../retry.md)
 for `RetrySchedule`, `Backoff`, `Jitter`, `RetrySetting`, decisions and reports.
-The packaged [http_retry example](../../examples/http_retry.rs) accepts a base URL
-and optional relative path:
-
-These commands run in the matching library source directory containing its
-`Cargo.toml`, after obtaining that source. Adding a dependency to an application
-does not install the library's examples into that application.
+The [http_retry example](../../examples/http_retry.rs) accepts a base URL and
+an optional relative path. Run the following command from the open-net crate
+directory containing the example and its `Cargo.toml`.
 
 ```sh
 cargo run --manifest-path Cargo.toml --no-default-features --features http-client --example http_retry -- http://127.0.0.1:8080 /status
@@ -68,10 +65,10 @@ replayed. Built-in status/transport policy can retry before returning the stream
 
 ## Retry a transient endpoint
 
-This example permits three attempts with two explicit delays. The 10-second
-total timeout is an example setting, not a new SDK default. Start a local server
-at `127.0.0.1:8080` with `/status`; the smoke fixture returns 503 twice and then
-200. Final status/result and report remain available after completion.
+This example permits three attempts with two explicit delays and a 10-second
+total timeout. To exercise all three attempts, configure a local server at
+`127.0.0.1:8080` to return 503 twice and then 200 for `/status`. Inspect the
+final status and retry report after completion.
 
 ```rust
 use open_net::api::{
@@ -133,20 +130,18 @@ every transport phase:
   `NetError::kind()` remains `Io` or `TimedOut`; the retry category does not change
   it to `ErrorKind::DeliveryUnknown`. `context().stage` is `None` when the phase
   cannot be established.
-- `Write` requires reliable evidence that writing failed. The current reqwest
-  backend does not reliably expose that distinction and does not emit this
-  category for execution failures. Ambiguous failures use `DeliveryUnknown`.
+- `Write` requires reliable evidence that writing failed. The SDK does not
+  report this category for request execution failures. It classifies ambiguous
+  failures as `DeliveryUnknown`.
 - `TimeoutBeforeSend` requires positive evidence that the timeout preceded
   sending. A `Write` stage, an elapsed timer, or a failed execution future does
-  not provide that evidence. The current backend does not emit this category
-  for execution failures.
+  not provide that evidence. The SDK does not report this category for
+  request execution failures.
 
-`RetryOn::standard()` does not select `DeliveryUnknown` or `Write`. Correctly
-classifying ambiguous execution failures as `DeliveryUnknown` narrows its retry
-behavior: failures previously grouped into `ReadReset` or `TimeoutBeforeSend`
-are no longer retried by `standard()` alone. With built-in classification, an
-endpoint must explicitly select `DeliveryUnknown` and still satisfy request
-safety and body replayability.
+`RetryOn::standard()` excludes `DeliveryUnknown` and `Write`. To retry an
+ambiguous execution failure under the built-in rules, explicitly select
+`DeliveryUnknown` for the endpoint. Request safety and body replayability
+still apply.
 
 HTTP/2 keepalive timeout before response headers retains `ErrorKind::TimedOut` and
 `http_timeout_phase = None`: a transport keepalive timer is not an SDK-owned
@@ -243,8 +238,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 already-jittered local delay and a valid server delay. It never caps or shortens a
 server minimum. Missing/invalid hints use the local delay. A hint longer than the
 remaining total budget causes a cancellable wait until total expiry and a timeout;
-it must not trigger an early retry. There is no `PreferServer`, `RespectWithCap`,
-or retry-after cap API.
+it must not trigger an early retry.
 
 ```rust
 use open_net::api::http::{HttpRetryPolicy, RetryAfterMode};
@@ -266,15 +260,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `RetrySetting<HttpRetryPolicy>` is the single source of retry selection on a
 request/options value. `Inherit` chooses the client default, `Disabled` explicitly
-uses one attempt, and `Policy(policy)` replaces the whole policy. No hidden
-boolean or separate public `retry_policy` field competes with that choice.
+uses one attempt, and `Policy(policy)` replaces the whole policy.
 
 `HttpRequestTrait::retry_setting()` defaults to `Inherit`. `send` and `send_wait`
 use that selection. `send_with_options` and `send_wait_with_options` use the
 explicit options as authoritative; options `Inherit` means the client default,
 not the trait policy. An adapter can deliberately copy `request.retry_setting()`
-into its options before submission. All existing enqueue ownership and once-only
-callback contracts remain in force.
+into its options before submission. The [callback contract](callback_requests.md)
+defines request ownership and once-only completion.
 
 ```rust
 use open_net::api::{
@@ -310,45 +303,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`HttpRequestOptions` public fields remain `replayable_body: bool` (default `true`)
+`HttpRequestOptions` exposes `replayable_body: bool` (default `true`)
 and `request_id: Option<HttpRequestId>` (default `None`). Retry selection and
-`HttpTimeouts` are accessed through methods. Durations, custom request IDs,
-headers and admission errors follow their existing validation rules.
+`HttpTimeouts` are accessed through methods. See [timeouts and admission](timeouts_and_admission.md)
+for duration validation and admission errors.
 
-## Migration from the previous API
+## Configure and inspect a retry policy
 
-| Previous API | Current API |
-| --- | --- |
-| Imports from `open_net::api::http` for `Backoff`, `RetrySetting`, `RetryContext`, `RetryEvent`, `RetryObserver`, `RetryObserverHandle`, `RetryReport` | Import these common types from `open_net::api::retry`; the old HTTP re-exports are removed |
-| `RetryPolicy`, `RetryPolicyBuilder`, `RetryPolicyError` | `HttpRetryPolicy`, `HttpRetryPolicyBuilder`, common `RetryConfigError` |
-| `RetryPolicy::new(retries)` / policy `max_attempts`, backoff and max-delay setters | `RetrySchedule::builder().max_attempts(retries + 1).backoff(...).build()?`, then policy `.schedule(...)`; validate arithmetic in caller code |
-| Construction: `RetryPolicy::none()` / `no_retry()` | `HttpRetryPolicy::no_retry()`; the `none` alias is removed |
-| Construction: `RetryPolicy::standard()` | No direct constructor. Build a three-attempt schedule with `Backoff::exponential(Duration::from_millis(50), 2.0, Duration::from_secs(30))`, then select `.retry_on(RetryOn::standard())`; the policy's default safety remains Automatic |
-| Configuration: `with_retryable_statuses(statuses)` | Configure the policy builder with `.retry_on(RetryOn::none().with_statuses(statuses))`, or start from the desired existing reason set to preserve other categories |
-| Configuration: `with_transport_errors(enabled)` | Select categories through `RetryOn::with_transport(...)` and buffered body failures through `with_body_read(...)`; no direct boolean shortcut remains |
-| Configuration: `with_non_idempotent(enabled)` | Set builder `.safety(RequestSafety::IdempotentByContract)` for the former true setting, or `.safety(RequestSafety::Automatic)` for false; body replayability still applies |
-| Queries: `RetryPolicy::max_attempts()`, `max_retries()`, `backoff()` | `policy.schedule().max_attempts()`, its value minus one, and `policy.schedule().backoff()`; the validated attempt count is always at least one |
-| Delay queries: `RetryPolicy::backoff_delay(...)`, `retry_delay(...)` | Use `policy.schedule().delay_for(ordinal)?` for the deterministic local delay, then `policy.retry_after().select(server_delay, local_delay)` when needed; there is no single public replacement for the complete runtime jitter/deadline calculation |
-| Reason queries: `should_retry_status(status)`, `should_retry_reason(reason)` | `policy.retry_on().allows(RetryReason::HttpStatus(status))` and `policy.retry_on().allows(reason)` inspect the reason selection; they do not authorize a complete replay |
-| Runtime eligibility queries: `allows_method`, `should_retry_error`, `can_retry_attempt` | Removed without direct public equivalents; runtime combines safety, replayability, error classification, attempt count and deadlines. Inspect `safety()`, `retry_on()` and `schedule()` for configuration only |
-| `Backoff::exponential(initial, max)` / `Backoff::Exponential { initial, max }` | Add the `multiplier` argument/field; `2.0` preserves the previous doubling factor |
-| `Backoff::delay_for(ordinal) -> Duration` | Returns `Result<Duration, RetryConfigError>`; ordinal zero and sequence overflow are errors, and sequence overflow no longer repeats the last value |
-| `RetrySetting::None` | `RetrySetting::Disabled` |
-| `RetrySetting::resolve(&default)` | `RetrySetting<HttpRetryPolicy>::resolve(&default, HttpRetryPolicy::no_retry())` |
-| Request `.retry_policy(...)` / options `.with_retry_policy(...)` | `.retry_setting(RetrySetting::Policy(...))` / `.with_retry_setting(...)` |
-| Trait `retry_policy()` | `retry_setting() -> RetrySetting<HttpRetryPolicy>` |
-| `ApplicationPredicate` and `with_application` | Three-way `HttpRetryPolicyBuilder::classifier` |
-| Policy attempt timeout / total deadline | `HttpTimeouts` |
-| `PreferServer`, `RespectWithCap`, retry-after cap | `Ignore` or `Respect` |
-| HTTP-specific `RetryContext`, report reason/error fields | Common timing context/report; inspect final response/error separately |
-| `HttpCompletion` structure | Adds `retry_report: RetryReport` and `retry_report()`; callers constructing literals must provide it |
-| Response/error report access | New `HttpResponse::retry_report()` and `NetError::retry_report()` return optional borrowed reports |
+Import HTTP policy types from `open_net::api::http`. Shared scheduling and
+reporting types, including `RetrySchedule`, `Backoff`, `RetrySetting`,
+`RetryConfigError`, `RetryContext`, `RetryEvent`, `RetryObserver`,
+`RetryObserverHandle` and `RetryReport`, live in `open_net::api::retry`.
 
-Old compatibility aliases are intentionally removed. The client setter remains
-`with_default_retry_policy`, now accepting `HttpRetryPolicy`. `request`, `send`,
-`send_wait`, and the explicit-options entry points retain their result/callback
-signatures. [Responses](requests_and_responses.md), completion handles and
-[`NetError`](../retry.md#neterrorretry_report) expose the common report.
+1. Set the total number of attempts with `RetrySchedule::builder().max_attempts(count)`.
+   Three attempts allow up to two retries. For exponential delays, pass the
+   initial delay, multiplier and maximum delay to `Backoff::exponential`.
+   A multiplier of `2.0` doubles each delay up to the maximum.
+2. Pass the validated schedule to `HttpRetryPolicy::builder().schedule(schedule)`.
+   Choose reasons with `RetryOn::standard()` or start from `RetryOn::none()`
+   and set `with_statuses`, `with_transport`, `with_body_read` or
+   `with_timeout_phases`. Use `classifier` for application decisions.
+3. Keep `RequestSafety::Automatic` unless the endpoint contract justifies another
+   policy. Only use `IdempotentByContract` when repeating the operation is safe.
+   Configure attempt and total budgets in `HttpTimeouts`.
+4. Install the policy with `HttpClientConfig::with_default_retry_policy`.
+   For an individual operation use `HttpRequestBuilder::retry_setting` or
+   `HttpRequestOptions::with_retry_setting`. To inspect the effective choice,
+   call `setting.resolve(&default, HttpRetryPolicy::no_retry())`.
+
+Inspect `policy.schedule().max_attempts()` and `policy.schedule().backoff()`
+for the configured limit and delays. `policy.schedule().delay_for(ordinal)?`
+returns the deterministic delay before a one-based retry. An ordinal of zero
+or one outside the schedule returns `RetryConfigError`. The same error type
+covers invalid ordinals and out-of-range sequences in `Backoff::delay_for`.
+Use `policy.retry_after().select(server_delay, local_delay)` to combine a
+server hint and a local delay. Execution also applies jitter and deadlines.
+
+`policy.retry_on().allows(RetryReason::HttpStatus(status))` checks the reason
+selection. A replay also needs a safe request, a replayable body, remaining
+attempts and enough time. Inspect the final response or error for the outcome.
+[`HttpResponse::retry_report()`](#httpresponseretry_report) and
+[`NetError::retry_report()`](../retry.md#neterrorretry_report) return optional
+borrowed reports. For callbacks, `HttpCompletion` includes a `retry_report`
+field and `retry_report()` borrows that report.
 
 ## `HttpRetryPolicy::no_retry()`
 

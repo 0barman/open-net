@@ -6,9 +6,11 @@ use open_net::ws::ConnectionEvent;
 use open_net::ws::ConnectionEventKind as Kind;
 use session::SessionGuard;
 
-use open_net::error::ErrorStage;
-use open_net::ws::{ConnectOptions, ReconnectPolicy, WebSocketClientConfig};
-use open_net::{NetError, OpenNet, WebSocketClient};
+use open_net::error::{ErrorKind, ErrorStage};
+use open_net::ws::{
+    ConnectOptions, JournalOptions, ReconnectPolicy, RetryDecision, WebSocketClientConfig,
+};
+use open_net::{NetError, OpenNet, StatusCode, WebSocketClient};
 use session::ObservedSession;
 
 use std::future::Future;
@@ -856,6 +858,22 @@ async fn status_matrix_stops_auth_failures_and_retries_transient_http_failures()
             count(&seen, |kind| matches!(kind, Kind::Closed { .. })) == 1,
             "HTTP session terminated incorrectly",
         )?;
+        let terminal = events
+            .session
+            .closed()
+            .await
+            .err()
+            .ok_or_else(|| error("missing HTTP failure"))?;
+        let kind = if expected == 1 {
+            ErrorKind::HandshakeRejected
+        } else {
+            ErrorKind::RetryExhausted
+        };
+        check(
+            terminal.kind() == kind
+                && terminal.http_status() == Some(StatusCode::from_u16(status)?),
+            "terminal HTTP status or retry classification changed",
+        )?;
         check(
             seen.iter()
                 .filter(|e| matches!(e.kind, Kind::AttemptFailed { .. }))
@@ -868,6 +886,183 @@ async fn status_matrix_stops_auth_failures_and_retries_transient_http_failures()
         )
         .await??;
     }
+    Ok(())
+}
+
+async fn observe_upgrade_statuses(
+    client: &WebSocketClient,
+    options: ConnectOptions,
+    journal: JournalOptions,
+    statuses: &[StatusCode],
+) -> TestResult<ObservedSession> {
+    let mut session = client
+        .start_session_with_upgrade_retry_statuses(options, Some(journal), statuses)
+        .await?;
+    let journal = session
+        .take_journal()
+        .ok_or_else(|| error("session omitted requested journal"))?;
+    Ok(ObservedSession { session, journal })
+}
+
+#[tokio::test]
+async fn extra_upgrade_statuses_apply_to_initial_and_reconnected_handshakes() -> TestResult {
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        let code = status.as_u16();
+        let peer = Peer::start(vec![code, 101, code, 101, code]).await?;
+        let net = OpenNet::new()?;
+        let client = make_client(&net, "extra-upgrade-status").await?;
+        let mut config = options(&peer.url);
+        config.reconnect = policy(1);
+        let mut events =
+            observe_upgrade_statuses(&client, config, JournalOptions::default(), &[status]).await?;
+        let mut previous_connection = None;
+        for _ in 0..2 {
+            if previous_connection.is_some() {
+                peer.close_connections.send(())?;
+                let ended = next(&mut events).await?;
+                check(
+                    matches!(ended.kind, Kind::Disconnected { .. }),
+                    "missing disconnect",
+                )?;
+            }
+            let rejected = next_attempt_result(&mut events).await?;
+            check(
+                matches!(rejected.kind, Kind::AttemptFailed { error, retry: RetryDecision::Scheduled { .. }, .. }
+                if error.kind() == ErrorKind::HandshakeRejected && error.http_status() == Some(status)),
+                "origin rejection did not schedule a retry",
+            )?;
+            let established = next_attempt_result(&mut events).await?;
+            let Kind::Established { connection } = established.kind else {
+                return Err(error("retry did not establish"));
+            };
+            check(
+                connection.session_id == events.session.id()
+                    && Some(connection.connection_id) != previous_connection,
+                "retry changed session or reused a physical connection",
+            )?;
+            previous_connection = Some(connection.connection_id);
+        }
+        check(peer.count() == 4, "unexpected number of origin handshakes")?;
+        events.session.cancel();
+        drain(&mut events).await?;
+        let mut fresh = options(&peer.url);
+        fresh.reconnect = policy(1);
+        let session = client.start_session(fresh, None).await?;
+        let result = bounded("new session uses default classification", session.closed()).await?;
+        check(
+            matches!(result, Err(error) if error.kind() == ErrorKind::HandshakeRejected && error.http_status() == Some(status))
+                && peer.count() == 5,
+            "additional statuses leaked to a later session",
+        )?;
+        client.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn extra_upgrade_statuses_respect_disabled_and_exhausted_retry_policies() -> TestResult {
+    for (status, retries, attempts, kind) in [
+        (StatusCode::FORBIDDEN, 0, 1, ErrorKind::HandshakeRejected),
+        (StatusCode::FORBIDDEN, 1, 2, ErrorKind::RetryExhausted),
+        (StatusCode::UNAUTHORIZED, 1, 1, ErrorKind::HandshakeRejected),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            1,
+            2,
+            ErrorKind::RetryExhausted,
+        ),
+    ] {
+        let peer = Peer::start(vec![status.as_u16(), status.as_u16()]).await?;
+        let net = OpenNet::new()?;
+        let client = make_client(&net, "extra-upgrade-budget").await?;
+        let mut config = options(&peer.url);
+        config.reconnect = policy(retries);
+        let mut events = observe_upgrade_statuses(
+            &client,
+            config,
+            JournalOptions::default(),
+            &[StatusCode::FORBIDDEN],
+        )
+        .await?;
+        let seen = drain(&mut events).await?;
+        let terminal = events
+            .session
+            .closed()
+            .await
+            .err()
+            .ok_or_else(|| error("missing terminal rejection"))?;
+        check(
+            terminal.kind() == kind && terminal.http_status() == Some(status),
+            "terminal rejection lost its status or retry classification",
+        )?;
+        check(
+            peer.count() == attempts
+                && count(&seen, |event| {
+                    matches!(
+                        event,
+                        Kind::AttemptFailed {
+                            retry: RetryDecision::Stop,
+                            ..
+                        }
+                    )
+                }) == 1,
+            "retry budget did not stop the expected attempt",
+        )?;
+        client.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_scheduled_extra_status_retry_prevents_another_handshake() -> TestResult {
+    let peer = Peer::start(vec![403, 101]).await?;
+    let net = OpenNet::new()?;
+    let client = make_client(&net, "cancel-upgrade-status").await?;
+    let mut config = options(&peer.url);
+    config.reconnect = ReconnectPolicy::Backoff(open_net::ws::BackoffConfig {
+        initial_delay: Duration::from_secs(60),
+        max_delay: Duration::from_secs(60),
+        ..Default::default()
+    });
+    // Leave the first attempt's journal entries unread until cancellation so
+    // that a short jitter sample cannot admit a second attempt before we cancel.
+    let journal = JournalOptions {
+        max_events: 4,
+        ..Default::default()
+    };
+    let mut events =
+        observe_upgrade_statuses(&client, config, journal, &[StatusCode::FORBIDDEN]).await?;
+    let mut state = events.session.watch_state()?;
+    bounded("schedule extra-status retry", async {
+        // A short jitter delay can elapse before the watcher sees its deadline.
+        // The journal still records Scheduled and holds the next attempt.
+        while !matches!(
+            state.current().state,
+            open_net::ws::ConnectionState::Reconnecting { .. }
+        ) {
+            if state.recv().await?.is_none() {
+                return Err(error("session ended before scheduling a retry"));
+            }
+        }
+        Ok(())
+    })
+    .await??;
+    events.session.cancel();
+    let seen = drain(&mut events).await?;
+    check(
+        peer.count() == 1
+            && count(&seen, |event| {
+                matches!(
+                    event,
+                    Kind::AttemptFailed {
+                        retry: RetryDecision::Scheduled { .. },
+                        ..
+                    }
+                )
+            }) == 1,
+        "cancelled retry initiated another handshake",
+    )?;
+    client.shutdown().await?;
     Ok(())
 }
 

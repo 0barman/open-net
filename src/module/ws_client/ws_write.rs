@@ -246,6 +246,7 @@ pub(crate) async fn run_write_loop<W>(
     crate::log_t!(LogType::WSC; "ws.write.run_write_loop", "arg_write_present|arg_context_generation|arg_context_data_frame_payload_size|arg_context_control_write_timeout|arg_context_data_frame_write_timeout|arg_context_heartbeat_enabled|arg_write_retirement_present", true, context.generation, context.data_frame_payload_size, context.control_write_timeout, context.data_frame_write_timeout, context.heartbeat_config.is_some(), true);
     let mut write = ClassifiedSink::new(write);
     let WriteLoopContext {
+        handshake,
         cancel_domain_gate,
         queue,
         urgent_queue,
@@ -261,6 +262,8 @@ pub(crate) async fn run_write_loop<W>(
         heartbeat_config,
         heartbeat: heartbeat_state,
     } = context;
+    let report_failure =
+        |error, kind| send_write_end(&io_event_tx, generation, error, kind, &cancel, &handshake);
     let heartbeat_retry = heartbeat_config
         .as_ref()
         .map(|config| config.retry.clone())
@@ -268,7 +271,7 @@ pub(crate) async fn run_write_loop<W>(
     let mut heartbeat = match HeartbeatSchedule::new(heartbeat_config) {
         Ok(schedule) => schedule,
         Err(error) => {
-            send_write_end(&io_event_tx, generation, error, write.end_kind(), &cancel).await;
+            report_failure(error, write.end_kind()).await;
             return;
         }
     };
@@ -313,8 +316,7 @@ pub(crate) async fn run_write_loop<W>(
                     return
                 }
                 Some(ControlAction::Failed { error, .. }) => {
-                    send_write_end(&io_event_tx, generation, error, write.end_kind(), &cancel)
-                        .await;
+                    report_failure(error, write.end_kind()).await;
                     return;
                 }
                 None => {}
@@ -330,8 +332,7 @@ pub(crate) async fn run_write_loop<W>(
             .await
             {
                 if error.kind() != crate::error::ErrorKind::Cancelled {
-                    send_write_end(&io_event_tx, generation, error, write.end_kind(), &cancel)
-                        .await;
+                    report_failure(error, write.end_kind()).await;
                 }
                 return;
             }
@@ -359,8 +360,7 @@ pub(crate) async fn run_write_loop<W>(
                     return
                 }
                 Some(ControlAction::Failed { error, .. }) => {
-                    send_write_end(&io_event_tx, generation, error, write.end_kind(), &cancel)
-                        .await;
+                    report_failure(error, write.end_kind()).await;
                     return;
                 }
                 None => {}
@@ -376,8 +376,7 @@ pub(crate) async fn run_write_loop<W>(
             .await
             {
                 if error.kind() != crate::error::ErrorKind::Cancelled {
-                    send_write_end(&io_event_tx, generation, error, write.end_kind(), &cancel)
-                        .await;
+                    report_failure(error, write.end_kind()).await;
                 }
                 return;
             }
@@ -445,8 +444,7 @@ pub(crate) async fn run_write_loop<W>(
                         return
                     }
                     ControlAction::Failed { error, .. } => {
-                        send_write_end(&io_event_tx, generation, error, write.end_kind(), &cancel)
-                            .await;
+                        report_failure(error, write.end_kind()).await;
                         return;
                     }
                 }
@@ -466,8 +464,7 @@ pub(crate) async fn run_write_loop<W>(
                 .await
                 {
                     if error.kind() != crate::error::ErrorKind::Cancelled {
-                        send_write_end(&io_event_tx, generation, error, write.end_kind(), &cancel)
-                            .await;
+                        report_failure(error, write.end_kind()).await;
                     }
                     return;
                 }
@@ -488,8 +485,7 @@ pub(crate) async fn run_write_loop<W>(
                 .await
                 {
                     if error.kind() != crate::error::ErrorKind::Cancelled {
-                        send_write_end(&io_event_tx, generation, error, write.end_kind(), &cancel)
-                            .await;
+                        report_failure(error, write.end_kind()).await;
                     }
                     return;
                 }
@@ -506,8 +502,7 @@ pub(crate) async fn run_write_loop<W>(
                 .await
                 {
                     if error.kind() != crate::error::ErrorKind::Cancelled {
-                        send_write_end(&io_event_tx, generation, error, write.end_kind(), &cancel)
-                            .await;
+                        report_failure(error, write.end_kind()).await;
                     }
                     return;
                 }
@@ -525,8 +520,7 @@ pub(crate) async fn run_write_loop<W>(
                 .await
                 {
                     if error.kind() != crate::error::ErrorKind::Cancelled {
-                        send_write_end(&io_event_tx, generation, error, write.end_kind(), &cancel)
-                            .await;
+                        report_failure(error, write.end_kind()).await;
                     }
                     return;
                 }
@@ -542,14 +536,7 @@ pub(crate) async fn run_write_loop<W>(
                             Ok(active) => Some(active),
                             Err(error) => {
                                 request.complete(Err(error.clone()));
-                                send_write_end(
-                                    &io_event_tx,
-                                    generation,
-                                    error,
-                                    write.end_kind(),
-                                    &cancel,
-                                )
-                                .await;
+                                report_failure(error, write.end_kind()).await;
                                 return;
                             }
                         }
@@ -579,8 +566,7 @@ pub(crate) async fn run_write_loop<W>(
                     RequestAction::Continue => {}
                     RequestAction::Stop => return,
                     RequestAction::StopWithError(error) => {
-                        send_write_end(&io_event_tx, generation, error, write.end_kind(), &cancel)
-                            .await;
+                        report_failure(error, write.end_kind()).await;
                         return;
                     }
                 }
@@ -1089,8 +1075,15 @@ where
             Err(NetError::from(ErrorKind::Cancelled).with_stage(ErrorStage::Close))
         }
         result = tokio::time::timeout_at(deadline, async {
-            write.send(message).await?;
-            write.close().await
+            match write.send(message).await {
+                // The reader can receive a Close between the worker selecting
+                // local close and this send. Tungstenite has already queued the
+                // automatic reply; flush it without adding a second frame.
+                Err(WsError::Protocol(tokio_tungstenite::tungstenite::error::ProtocolError::SendAfterClosing)) => {
+                    write.flush().await
+                }
+                result => result,
+            }
         }) => match result {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
@@ -2423,12 +2416,16 @@ async fn send_write_end(
     error: NetError,
     kind: IoEndKind,
     cancel: &CancellationToken,
+    handshake: &crate::module::ws_client::io_diagnostics::CloseHandshake,
 ) {
     let error = if error.context().stage.is_none() {
         error.with_stage(crate::error::ErrorStage::Write)
     } else {
         error
     };
+    // The worker can already be waiting for Close rather than polling its
+    // bounded event lane. Record this generation's cause before sending there.
+    handshake.writer_failed(&error, kind);
     crate::log_t!(LogType::WSC; "ws.write.send_write_end", "arg_io_event_tx_present|generation|error_kind|error_stage|kind|arg_cancel_present|cancelled", true, generation, format!("{:?}", error.kind()), format!("{:?}", error.context().stage), format!("{kind:?}"), true, cancel.is_cancelled());
     if matches!(
         error.kind(),
@@ -2631,6 +2628,44 @@ mod tests {
         ) -> Poll<Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[tokio::test]
+    async fn local_close_racing_a_decoded_peer_close_flushes_one_automatic_reply() -> TestResult {
+        use futures_util::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+        let (socket, mut peer) = tokio::io::duplex(512);
+        let (mut writer, mut reader) = WebSocketStream::from_raw_socket(socket, Role::Client, None)
+            .await
+            .split();
+        // The peer's Close reaches tungstenite before the local command reaches
+        // the sink. Its queued reply must be the only Close sent on the wire.
+        peer.write_all(&[0x88, 2, 0x03, 0xe8]).await?;
+        check!(matches!(
+            reader.next().await,
+            Some(Ok(Message::Close(Some(_))))
+        ))?;
+        let budget = Duration::from_secs(1);
+        send_close_frame(
+            &mut writer,
+            None,
+            Instant::now() + budget,
+            budget,
+            &CancellationToken::new(),
+        )
+        .await?;
+        drop((writer, reader));
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).await?;
+        check_eq!(wire.len(), 8)?;
+        check_eq!(&wire[..2], &[0x88, 0x82])?;
+        check_eq!(
+            [wire[6] ^ wire[2], wire[7] ^ wire[3]],
+            1000_u16.to_be_bytes()
+        )?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -4207,6 +4242,7 @@ mod tests {
         let writer = tokio::spawn(run_write_loop(
             sink,
             WriteLoopContext {
+                handshake: Default::default(),
                 cancel_domain_gate: None,
                 queue: PriorityWriteQueue::new(1, 64)?,
                 urgent_queue: PriorityWriteQueue::new(1, 64)?,
@@ -4270,6 +4306,7 @@ mod tests {
         let writer = tokio::spawn(run_write_loop(
             RecordingSink::new(None),
             WriteLoopContext {
+                handshake: Default::default(),
                 cancel_domain_gate: None,
                 queue: business_queue,
                 urgent_queue,
@@ -4337,6 +4374,7 @@ mod tests {
         let writer = tokio::spawn(run_write_loop(
             sink,
             WriteLoopContext {
+                handshake: Default::default(),
                 cancel_domain_gate: None,
                 queue: business_queue,
                 urgent_queue,
@@ -4407,6 +4445,7 @@ mod tests {
         let writer = tokio::spawn(run_write_loop(
             sink,
             WriteLoopContext {
+                handshake: Default::default(),
                 cancel_domain_gate: None,
                 queue: Arc::clone(&business_queue),
                 urgent_queue,

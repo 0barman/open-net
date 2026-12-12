@@ -244,7 +244,7 @@ async fn reader(
         read,
         ReadLoopContext {
             runtime,
-            peer_close: Arc::new(Default::default()),
+            handshake: Arc::new(Default::default()),
             control_tx: controls,
             io_event_tx: event_tx,
             generation: 901,

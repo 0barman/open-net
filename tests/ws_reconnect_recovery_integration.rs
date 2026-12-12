@@ -552,7 +552,13 @@ async fn proxy_authentication_rejection_does_not_restart_on_hints() -> TestResul
     };
     let target = "ws://origin.invalid/recovery";
     let outcome: TestResult = async {
-        let failed_session = client.start_session(initial, None).await?;
+        let failed_session = client
+            .start_session_with_upgrade_retry_statuses(
+                initial,
+                None,
+                &[open_net::StatusCode::PROXY_AUTHENTICATION_REQUIRED],
+            )
+            .await?;
         let failed = bounded("proxy auth rejection", failed_session.wait_connected()).await?;
         check(
             failed.err().as_ref().map(|error| error.kind())

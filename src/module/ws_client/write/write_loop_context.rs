@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 /// 每次连接成功都会为当前连接代次创建新的上下文。业务队列与待响应视图可跨
 /// 自动重连共享，而控制通道、取消令牌、心跳关联状态和连接代次只属于当前 I/O。
 pub(crate) struct WriteLoopContext {
+    pub(crate) handshake: Arc<crate::module::ws_client::io_diagnostics::CloseHandshake>,
     pub(crate) cancel_domain_gate: Option<Arc<crate::module::ws_client::network_io::DomainIoGate>>,
     /// 跨连接共享的有界业务请求优先级队列。
     pub(crate) queue: Arc<PriorityWriteQueue>,

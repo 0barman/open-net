@@ -272,7 +272,7 @@ pub struct NetError {
 impl NetError {
     /// Returns the passive report reference attached by an observed failure path.
     ///
-    /// HTTP and WebSocket adapters attach the reference of the operation they
+    /// HTTP, WebSocket and TCP adapters attach the reference of the operation they
     /// observed; its operation kind distinguishes a request, stream, message, or
     /// logical retry operation. A logical operation can select its own reference
     /// when returning an underlying attempt's error. The error classification and

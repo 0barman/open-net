@@ -18,19 +18,16 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 See [configuration](configuration.md) for queue defaults and [callback requests](callback_requests.md)
 for ownership when a submission is rejected. `async` creates a future;
 `.await` lets the runtime make progress while waiting. `?` returns an error to the
-caller. Poll request/admission futures inside an active Tokio runtime
-with its drivers enabled; a bounded admission wait creates a Tokio timer.
-HTTP shutdown waits use SDK-owned cleanup and need no caller Tokio runtime. See
+caller. Poll request and admission futures inside the request runtime
+with its drivers enabled. A bounded admission wait uses the time driver.
+The SDK owns cleanup, so shutdown can be awaited on another executor. See
 [the runtime contract and synchronous bridge](README.md) for the full boundary.
 Durations below use `std::time::Duration`, not an implicit integer unit.
 
@@ -59,7 +56,7 @@ representable by the monotonic clock. No callback parameters apply.
 | `with_idle_read_timeout(self, timeout: Duration) -> Self` | `timeout`, required | Bound waiting for nonempty body bytes, including the first byte |
 | `without_idle_read_timeout(self) -> Self` | None | Disable the body progress budget |
 | `with_attempt_timeout(self, timeout: Duration) -> Self` | `timeout`, required | Bound preparation and execution of one attempt through body completion |
-| `without_attempt_timeout(self) -> Self` | None | Disable attempt timeout even if legacy settings supply one |
+| `without_attempt_timeout(self) -> Self` | None | Disable attempt timeout even if the client sets `timeout` |
 | `with_total_timeout(self, timeout: Duration) -> Self` | `timeout`, required | Bound the operation including admission, middleware, retries and body |
 | `without_total_timeout(self) -> Self` | None | Disable the inherited client total timeout |
 
@@ -92,7 +89,7 @@ request field uses the client field. If both inherit:
 
 | Budget | Fallback |
 | --- | --- |
-| Admission | 30 seconds, independent of the legacy request timeout |
+| Admission | 30 seconds, independent of the client's `timeout` field |
 | Headers | Disabled |
 | IdleRead | Disabled |
 | Attempt | Client `timeout` (30 seconds initially) |
@@ -345,7 +342,7 @@ A new override object with every phase set to inherit.
 
 ### Errors and behavior
 
-Infallible; inheriting does not mean disabled. Admission falls back to 30 seconds and Attempt to the legacy client timeout setting.
+The constructor is infallible. Inherited phases use their fallback values. Admission defaults to 30 seconds and Attempt uses the client's `timeout` field.
 
 ### Example
 
@@ -597,7 +594,7 @@ The updated override object.
 
 ### Errors and behavior
 
-No immediate validation error. Installation validates durations: client configuration returns InvalidConfig, callback options or request build return InvalidInput. The last setting for this phase wins. An explicit setting replaces the inherited legacy client attempt limit.
+The setter stores the duration for validation at installation. An invalid duration returns `InvalidConfig` in client configuration and `InvalidInput` in callback options or during request construction. The last setting for this phase wins. An explicit setting replaces the inherited `HttpClientConfig::timeout` value.
 
 ### Example
 
@@ -633,7 +630,7 @@ The updated object with this phase explicitly disabled.
 
 ### Errors and behavior
 
-Infallible. Explicit disable overrides client and fallback values, while other phase budgets remain active. It does not mean an operation can never time out. An explicit setting replaces the inherited legacy client attempt limit.
+Infallible. Explicit disable overrides client and fallback values, while other phase budgets remain active. It does not mean an operation can never time out. An explicit setting replaces the inherited `HttpClientConfig::timeout` value.
 
 ### Example
 

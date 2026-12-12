@@ -1,3 +1,5 @@
+pub use crate::module::tcp_transport::keepalive::TcpKeepaliveConfig;
+use crate::module::tcp_transport::keepalive::nonzero_duration;
 use crate::error::NetError;
 use crate::Result;
 use std::time::{Duration, Instant};
@@ -28,8 +30,8 @@ pub struct WebSocketClientConfig {
     pub tcp: TcpConfig,
     /// Active Ping/Pong heartbeat configuration; `None` means disabling active heartbeat.
     pub heartbeat: Option<HeartbeatConfig>,
-    /// Maximum time to wait for the closing handshake and I/O task to finish
-    /// during shutdown; the default is 2 seconds.
+    /// Total budget for the closing handshake and I/O cleanup. The default is
+    /// 2 seconds. Concurrent session close requests share the first deadline.
     pub close_timeout: Duration,
 }
 
@@ -448,71 +450,6 @@ impl TcpConfig {
     }
 }
 
-/// Idle wait time and probe interval for TCP keepalive probes; specific support depends on the running platform.
-#[derive(Clone, Debug)]
-pub struct TcpKeepaliveConfig {
-    /// How long after the connection is idle before sending keepalive probes, the default is 5 seconds.
-    pub idle: Duration,
-    /// The time interval between consecutive keepalive probes, default 2 seconds.
-    pub interval: Duration,
-}
-
-impl Default for TcpKeepaliveConfig {
-    fn default() -> Self {
-        Self {
-            idle: Duration::from_secs(5),
-            interval: Duration::from_secs(2),
-        }
-    }
-}
-
-impl TcpKeepaliveConfig {
-    /// Validates non-zero keepalive durations and platform-native ranges.
-    pub fn validate(&self) -> Result<()> {
-        nonzero_duration(self.idle, "tcp.keepalive.idle")?;
-        nonzero_duration(self.interval, "tcp.keepalive.interval")?;
-        // Match socket2's actual option conversion on each target. Unsupported
-        // options must not acquire artificial native range restrictions.
-        #[cfg(windows)]
-        {
-            native_keepalive_duration(self.idle, "tcp.keepalive.idle")?;
-            native_keepalive_duration(self.interval, "tcp.keepalive.interval")?;
-        }
-        #[cfg(all(
-            unix,
-            not(any(
-                target_os = "haiku",
-                target_os = "openbsd",
-                target_os = "nto",
-                target_os = "vita"
-            ))
-        ))]
-        native_keepalive_duration(self.idle, "tcp.keepalive.idle")?;
-        #[cfg(any(
-            target_os = "aix",
-            target_os = "android",
-            target_os = "dragonfly",
-            target_os = "emscripten",
-            target_os = "freebsd",
-            target_os = "fuchsia",
-            target_os = "hurd",
-            target_os = "illumos",
-            target_os = "ios",
-            target_os = "visionos",
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "netbsd",
-            target_os = "tvos",
-            target_os = "watchos",
-            target_os = "cygwin",
-            target_os = "nuttx",
-            all(target_os = "wasi", not(target_env = "p1"))
-        ))]
-        native_keepalive_duration(self.interval, "tcp.keepalive.interval")?;
-        Ok(())
-    }
-}
-
 /// Active Ping/Pong heartbeat parameters on each physical connection.
 #[derive(Clone, Debug)]
 pub struct HeartbeatConfig {
@@ -658,14 +595,6 @@ fn allocation_size(value: usize, field: &str, allow_zero: bool) -> Result<()> {
     }
 }
 
-fn nonzero_duration(value: Duration, field: &str) -> Result<()> {
-    if value.is_zero() {
-        Err(NetError::config(field, "must be greater than zero"))
-    } else {
-        Ok(())
-    }
-}
-
 pub(super) fn deadline(value: Duration, field: &str, allow_zero: bool) -> Result<()> {
     if !allow_zero {
         nonzero_duration(value, field)?;
@@ -674,30 +603,6 @@ pub(super) fn deadline(value: Duration, field: &str, allow_zero: bool) -> Result
         Err(NetError::config(
             field,
             "must fit a monotonic Instant deadline",
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-fn native_keepalive_duration(value: Duration, field: &str) -> Result<()> {
-    if value.as_millis() == 0 || value.as_millis() >= u32::MAX as u128 {
-        Err(NetError::config(
-            field,
-            "must be at least one millisecond and below u32::MAX milliseconds",
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn native_keepalive_duration(value: Duration, field: &str) -> Result<()> {
-    if value.as_secs() == 0 || value.as_secs() > i32::MAX as u64 {
-        Err(NetError::config(
-            field,
-            "must be at least one second and fit i32 seconds",
         ))
     } else {
         Ok(())

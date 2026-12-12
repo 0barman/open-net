@@ -20,10 +20,10 @@ cargo add futures
 ```
 
 Every Rust block is a separate complete `src/main.rs`. Copy one at a time and
-run `cargo run`. `futures::executor::block_on` waits for a future on an ordinary
-application thread; the SDK owns the workers needed to perform cleanup. An
-application Tokio runtime is not required for these examples. Do not call
-`block_on` from an SDK callback to wait for shutdown.
+run `cargo run`. These examples use `block_on` to wait on an ordinary application
+thread. The engine owns the workers needed for cleanup. The examples require
+no separate application runtime. Never block a library callback waiting for
+shutdown.
 
 If another dependency enables `ws-client`, Cargo combines those features.
 Engine construction then requires an application-selected TLS provider even if
@@ -180,7 +180,7 @@ Concurrent and repeated external waiters share the same shutdown outcome.
 
 ### Errors and behavior
 
-No caller Tokio runtime is required. Once closure starts, dropping or timing out
+The caller need not supply a runtime. Once closure starts, dropping or timing out
 one waiting future does not cancel cleanup. Another owner can wait again. A
 provider or callback that never returns can prevent completion; timing out the
 wait does not interrupt arbitrary user code.

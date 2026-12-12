@@ -40,6 +40,8 @@ mod net_status_clients;
 mod open_net_inner;
 #[cfg(test)]
 mod runtime_config_tests;
+#[cfg(feature = "tcp-client")]
+mod tcp_clients;
 #[cfg(all(test, feature = "ws-client"))]
 mod tests;
 #[cfg(feature = "ws-client")]
@@ -76,6 +78,8 @@ impl OpenNetInner {
                 #[cfg(feature = "quality-doctor")]
                 quality,
                 shutdown: None,
+                #[cfg(feature = "tcp-client")]
+                tcp_clients: Default::default(),
                 common_engine,
                 #[cfg(feature = "net-status")]
                 network_status,

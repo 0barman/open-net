@@ -1,4 +1,4 @@
-//! Passive, opt-in diagnostics for HTTP and WebSocket SDK operations.
+//! Passive, opt-in diagnostics for HTTP, WebSocket and TCP SDK operations.
 //!
 //! Enable the `quality-doctor` Cargo feature, configure an owner with
 //! [`QualityDoctorConfig::basic`] or [`QualityDoctorConfig::detailed`], and call that
@@ -78,7 +78,7 @@ pub enum QualityMode {
     Detailed,
 }
 
-/// Transport family attached by the HTTP or WebSocket adapter when it begins an observation.
+/// Transport family attached by the HTTP, WebSocket or TCP adapter when it begins an observation.
 /// Selecting a protocol does not enable its Cargo feature.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize)]
 #[non_exhaustive]
@@ -89,6 +89,8 @@ pub enum QualityProtocol {
     /// WebSocket message, request, receive, heartbeat, or connection observations emitted by
     /// the `ws-client` adapter.
     WebSocket,
+    /// Native raw dials, managed sessions, frames and heartbeat probes.
+    Tcp,
 }
 
 /// Population of SDK work represented by one report.
@@ -126,7 +128,14 @@ pub enum QualityOperationKind {
     /// Measures receive-side dispatch/routing work, not the preceding socket-read wait. Ping,
     /// Pong, and Close control frames do not create this report population.
     WsReceive,
-    /// An HTTP connector service invocation or one WebSocket connection-attempt observation.
+    /// A logical application frame across its TCP queue admissions, writes and retries.
+    /// Completion means a local flush. It does not imply application acknowledgement.
+    TcpMessage,
+    /// A complete framed TCP business message entering the session receive queue.
+    TcpReceive,
+    /// A managed TCP heartbeat through local flush and, when configured, response matching.
+    TcpHeartbeat,
+    /// An HTTP connector invocation, WebSocket attempt, raw TCP dial or TCP session attempt.
     /// HTTP observations cannot identify the pool-selected connection; WebSocket observations
     /// may include backoff/network/admission waits before handshake.
     Connection,
@@ -157,7 +166,7 @@ pub enum PhaseKind {
     /// HTTP interval waiting for the SDK in-flight admission permit. It does not measure
     /// connection-pool acquisition.
     PermitWait,
-    /// HTTP interval waiting for capacity in the request-submission or streaming-supervision
+    /// TCP interval from frame admission to writer claim, or HTTP interval waiting for capacity in the request-submission or streaming-supervision
     /// lane. It is not the full time between publication and worker dequeue.
     QueueWait,
     /// Milestone at the HTTP/WS queue publication boundary. HTTP records it immediately before
@@ -172,7 +181,7 @@ pub enum PhaseKind {
     /// HTTP interval covering per-attempt request preparation before execution. Nested request
     /// getter/build phases may overlap it.
     Preparation,
-    /// WebSocket interval awaiting handshake/provider output. It includes the provider future's
+    /// TCP or WebSocket interval awaiting handshake/provider output. It includes the provider future's
     /// own scheduling or application work.
     Provider,
     /// Detailed HTTP interval reading application request metadata/getters. The request path
@@ -238,15 +247,15 @@ pub enum PhaseKind {
     /// WebSocket connection interval reserving/admitting an attempt under the session budget,
     /// including surrounding gate/acknowledgement work.
     ConnectionAdmission,
-    /// WebSocket aggregate system-resolution API interval. Resolver cache/search/retry behavior
+    /// TCP or WebSocket aggregate system-resolution API interval. Resolver cache/search/retry behavior
     /// is opaque; an IP-literal target can also produce this interval without a DNS packet.
     /// HTTP dependency DNS timing is unsupported.
     Dns,
-    /// WebSocket aggregate TCP-connect interval, which can contain several individual candidate
+    /// TCP or WebSocket aggregate TCP-connect interval, which can contain several individual candidate
     /// attempts. System-resolution API time is separately observed by Dns; neither interval
     /// measures packets directly.
     TcpConnect,
-    /// Detailed WebSocket interval for one individual TCP address candidate. An ended candidate
+    /// Detailed TCP or WebSocket interval for one individual TCP address candidate. An ended candidate
     /// interval alone does not imply that candidate won or connected successfully.
     TcpCandidate,
     /// WebSocket TLS handshake interval to a configured TLS proxy, distinct from target-server
@@ -255,7 +264,7 @@ pub enum PhaseKind {
     /// WebSocket proxy CONNECT tunnel negotiation interval when the configured proxy path uses
     /// one.
     ProxyConnect,
-    /// WebSocket TLS handshake interval to the target server. Plaintext paths omit it; HTTP TLS
+    /// TCP or WebSocket TLS handshake interval to the target server. Plaintext paths omit it; HTTP TLS
     /// is opaque to this observer.
     Tls,
     /// WebSocket HTTP-upgrade handshake interval after the transport is prepared.
@@ -267,7 +276,9 @@ pub enum PhaseKind {
     /// WebSocket milestone after the sink accepts `start_send`. It is not proof that bytes
     /// reached the peer.
     StartSend,
-    /// WebSocket interval awaiting sink flush. Successful flush is an SDK write boundary, not
+    /// Interval spent writing one TCP frame to its transport, excluding the final flush.
+    Write,
+    /// TCP or WebSocket interval awaiting transport flush. Successful flush is an SDK write boundary, not
     /// peer acknowledgement.
     Flush,
     /// WebSocket milestone when the operation or heartbeat records its write boundary.
@@ -379,23 +390,24 @@ pub enum QualityDoctorState {
 }
 /// Protocol switches stored in a doctor's configuration.
 ///
-/// `Default` includes HTTP if `http-client` was compiled and WebSocket if `ws-client` was
-/// compiled. The switches do not enable Cargo features: selecting an unavailable protocol fails
-/// [`QualityDoctorConfig::validate`]. Selecting neither protocol is valid. JSON uses the
-/// boolean fields `http` and `ws`.
+/// `Default` selects each compiled transport (`http-client`, `ws-client`, `tcp-client`). The switches do not enable Cargo features: selecting an unavailable protocol fails
+/// [`QualityDoctorConfig::validate`]. Selecting no protocol is valid. JSON uses the
+/// boolean fields `http`, `ws` and `tcp`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct QualityProtocols {
     pub(crate) http: bool,
     pub(crate) ws: bool,
+    pub(crate) tcp: bool,
 }
 impl QualityProtocols {
     /// Creates explicit protocol switches. `http` selects HTTP observations and `websocket`
-    /// selects WebSocket observations. The values are stored unchanged; configuration
+    /// selects WebSocket observations. TCP is off until selected with [Self::with_tcp]. The values are stored unchanged; configuration
     /// validation rejects any selected protocol whose Cargo feature is absent.
     pub const fn new(http: bool, websocket: bool) -> Self {
         Self {
             http,
             ws: websocket,
+            tcp: false,
         }
     }
     /// Selects HTTP only. Requires `http-client` to pass owner configuration validation; does
@@ -408,7 +420,16 @@ impl QualityProtocols {
     pub const fn websocket() -> Self {
         Self::new(false, true)
     }
-    /// Selects neither protocol. This is valid and produces no network observations even if a
+    /// Selects TCP only. Requires the `tcp-client` feature.
+    pub const fn tcp() -> Self {
+        Self::none().with_tcp(true)
+    }
+    /// Selects or disables TCP without changing HTTP or WebSocket observation.
+    pub const fn with_tcp(mut self, enabled: bool) -> Self {
+        self.tcp = enabled;
+        self
+    }
+    /// Selects no protocols. This is valid and produces no network observations even if a
     /// collector is activated.
     pub const fn none() -> Self {
         Self::new(false, false)
@@ -419,12 +440,14 @@ impl QualityProtocols {
         match protocol {
             QualityProtocol::Http => self.http,
             QualityProtocol::WebSocket => self.ws,
+            QualityProtocol::Tcp => self.tcp,
         }
     }
 }
 impl Default for QualityProtocols {
     fn default() -> Self {
         Self::new(cfg!(feature = "http-client"), cfg!(feature = "ws-client"))
+            .with_tcp(cfg!(feature = "tcp-client"))
     }
 }
 /// Finite memory and query budgets, plus lazy retention durations.
@@ -470,8 +493,8 @@ impl QualityLimits {
     /// Sets this bound, replacing the default of 1,024. Valid range: `1..=65_536`; validation
     /// is deferred to [`QualityDoctorConfig::validate`].
     ///
-    /// Number of pending producer facts in the shared ingress queue. Full or contended ingress
-    /// drops diagnostic facts without making network producers wait. The combined phase budgets
+    /// Number of pending producer facts in the shared bounded queue. When the queue fills,
+    /// producers record loss without waiting for a reader. The combined phase budgets
     /// documented on configuration validation also apply.
     pub fn with_ingress_capacity(mut self, value: usize) -> Self {
         self.ingress = value;
@@ -562,8 +585,8 @@ impl QualityLimits {
     }
     /// Returns the configured bound. Default: 1,024; valid range: `1..=65_536`.
     ///
-    /// Number of pending producer facts in the shared ingress queue. Full or contended ingress
-    /// drops diagnostic facts without making network producers wait. Values returned from an
+    /// Number of pending producer facts in the shared bounded queue. When the queue fills,
+    /// producers record loss without waiting for a reader. Values returned from an
     /// unvalidated builder can lie outside that range.
     pub fn ingress_capacity(&self) -> usize {
         self.ingress
@@ -917,6 +940,7 @@ impl QualityDoctorConfig {
         }
         if (self.protocols.http && !cfg!(feature = "http-client"))
             || (self.protocols.ws && !cfg!(feature = "ws-client"))
+            || (self.protocols.tcp && !cfg!(feature = "tcp-client"))
         {
             return Err(QualityError::InvalidConfig("protocol_not_compiled"));
         }
@@ -1025,8 +1049,8 @@ pub enum QualityObservationState {
     /// A Begin was retained and no terminal observation boundary has been processed. Missing
     /// facts can leave this state stale.
     InProgress,
-    /// A Finish fact was retained. Its SDK outcome may still be Unknown or absent; inspect
-    /// completeness and outcome separately.
+    /// A terminal observation was retained, possibly through recovery after queue overflow.
+    /// Its SDK outcome can still be unknown or absent. Inspect completeness separately.
     Completed,
     /// An active observation reached retention age without a retained Finish. The maintenance
     /// read supplies its terminal timestamp and marks it incomplete.
@@ -1250,7 +1274,8 @@ pub struct QualityAssociations {
 impl QualityAssociations {
     /// Returns the adapter's attempt index/identity, if retained. HTTP uses the SDK request
     /// attempt counter; WS send/request retry paths use their retry counter, while WS
-    /// connection reports use the handshake attempt ID. Numbering is specific to the source
+    /// connection reports use the handshake attempt ID. TCP reports count dial attempts or
+    /// successful frame admissions, including the first. Numbering is specific to the source
     /// (connection attempts can begin at zero); do not assume a universal one-based sequence.
     /// `None` means no attempt association has been retained.
     pub fn attempt(&self) -> Option<u64> {
@@ -1264,20 +1289,20 @@ impl QualityAssociations {
     pub fn hop(&self) -> Option<u64> {
         self.hop
     }
-    /// Returns the WebSocket connection/generation ID attached when dispatch selects a
+    /// Returns the managed TCP or WebSocket connection/generation ID attached when dispatch selects a
     /// connection or a connection attempt succeeds. Receive and heartbeat paths copy the
     /// relevant connection generation. `None` is normal before selection and for HTTP, where
     /// the dependency does not reliably expose the selected pooled connection.
     pub fn connection(&self) -> Option<u64> {
         self.connection
     }
-    /// Returns the WebSocket session ID copied from the session runtime (or bound heartbeat
+    /// Returns the managed TCP or WebSocket session ID copied from the session runtime (or bound heartbeat
     /// context). It identifies SDK session context, not a server session token. HTTP
     /// observations do not populate this association; missing data also leaves `None`.
     pub fn session(&self) -> Option<u64> {
         self.session
     }
-    /// Returns the WebSocket connection/reconnect cycle generation copied when a
+    /// Returns the managed TCP or WebSocket connection/reconnect cycle generation copied when a
     /// connection-attempt observation begins. Several attempt reports can share a cycle. Other
     /// report populations generally leave it absent; it is not a retry count or a globally
     /// unique ID.
@@ -1333,6 +1358,12 @@ pub struct QualityReport {
     pub(crate) http_version: Option<QualityHttpVersion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) heartbeat_schedule_delay: Option<Duration>,
+    #[cfg(feature = "tcp-client")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tcp_priority: Option<crate::tcp::Priority>,
+    #[cfg(feature = "tcp-client")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tcp_replay_safety: Option<crate::tcp::ReplaySafety>,
     pub(crate) failure: Option<QualityFailure>,
     pub(crate) state: QualityObservationState,
     pub(crate) detail: QualityDetailState,
@@ -1345,6 +1376,16 @@ pub struct QualityReport {
     pub(crate) counters_saturated: bool,
 }
 impl QualityReport {
+    /// Scheduling priority of the observed TCP frame or heartbeat, when retained.
+    #[cfg(feature = "tcp-client")]
+    pub fn tcp_priority(&self) -> Option<crate::tcp::Priority> {
+        self.tcp_priority
+    }
+    /// Cross-generation replay contract, when retries are enabled on this TCP frame.
+    #[cfg(feature = "tcp-client")]
+    pub fn tcp_replay_safety(&self) -> Option<crate::tcp::ReplaySafety> {
+        self.tcp_replay_safety
+    }
     /// Returns the diagnostic report serialization schema discriminator stored when the report
     /// is created. It describes field/semantic compatibility for consumers of JSON, not the
     /// package release, protocol version, or report revision.
@@ -1498,7 +1539,8 @@ impl QualityReport {
     }
     /// Returns the largest cumulative application-byte count carried by retained report events,
     /// serialized as `bytes`. HTTP counts nonempty response-body chunks observed by the
-    /// adapter; WebSocket dispatch counts prepared outbound payload length and receive reports
+    /// adapter. TCP counts the wire bytes of one logical frame once across retries, including
+    /// its application framing. WebSocket dispatch counts prepared outbound payload length and receive reports
     /// count received payload length. Connection/heartbeat or uninstrumented byte paths can
     /// remain zero. This is neither wire bytes nor a combined upload/download total. Prepared
     /// outbound bytes can be counted even if a later send fails; the counter does not measure
@@ -1519,11 +1561,11 @@ impl QualityReport {
     pub fn dropped_phases(&self) -> u64 {
         self.phase_overflow
     }
-    /// Returns a conservative evidence-loss flag, not a transport-error flag. It is set for
-    /// observed ingress gaps, report-specific loss summaries, phase overflow, reconstructed
-    /// starts, missing interval ends at terminal observation, expiration/closure, or Completed
-    /// reports with absent/Unknown outcome. Collector-wide gaps can flag a report without
-    /// proving its own fact was lost; false is not proof of complete traffic coverage.
+    /// Returns a diagnostic evidence-loss flag. A lost fact affects the associated report,
+    /// including when the selected result or finish can be recovered. Further causes include
+    /// phase overflow, reconstructed starts, missing interval ends, expiration, owner closure
+    /// and completion without a known result. A false value cannot establish complete traffic
+    /// coverage because an operation may have had no probe.
     pub fn possibly_incomplete(&self) -> bool {
         self.possibly_incomplete
     }
@@ -1754,6 +1796,14 @@ impl QualityQuery {
 pub struct QualityCounters {
     pub(crate) begin_attempted: u64,
     pub(crate) begin_enqueued: u64,
+    pub(crate) begin_dropped: u64,
+    pub(crate) phase_events_dropped: u64,
+    pub(crate) result_dropped: u64,
+    pub(crate) finish_dropped: u64,
+    pub(crate) result_recovered: u64,
+    pub(crate) finish_recovered: u64,
+    pub(crate) unfinished_on_drop: u64,
+    pub(crate) expired_without_finish: u64,
     pub(crate) records_observed: u64,
     pub(crate) ingress_dropped: u64,
     pub(crate) ingress_lock_contended_dropped: u64,
@@ -1784,6 +1834,45 @@ impl QualityCounters {
     pub fn begin_enqueued(&self) -> u64 {
         self.begin_enqueued
     }
+    /// Begin events lost at ingress. These attempts produced no usable report reference.
+    /// Protocol filtering, active-capacity skips and ID exhaustion are separate.
+    pub fn begin_dropped(&self) -> u64 {
+        self.begin_dropped
+    }
+    /// Phase starts, ends and milestones lost at ingress. This excludes phase-budget
+    /// omissions reported by [`QualityReport::dropped_phases`].
+    pub fn phase_events_dropped(&self) -> u64 {
+        self.phase_events_dropped
+    }
+    /// Result events lost at ingress, including those whose first selected outcome was
+    /// subsequently recovered. A recovered selection still contributes to ingress loss.
+    pub fn result_dropped(&self) -> u64 {
+        self.result_dropped
+    }
+    /// Finish events lost at ingress. Recovery does not subtract from this count.
+    pub fn finish_dropped(&self) -> u64 {
+        self.finish_dropped
+    }
+    /// Reports whose missing result was restored by a reader from the probe's saved
+    /// selection. The result timestamp belongs to selection, not recovery.
+    pub fn result_recovered(&self) -> u64 {
+        self.result_recovered
+    }
+    /// Reports whose observation boundary was restored by a reader from the probe's
+    /// saved finish time. Other diagnostic facts may still be missing.
+    pub fn finish_recovered(&self) -> u64 {
+        self.finish_recovered
+    }
+    /// Last probe leases released without an explicit finish during collection. This is a diagnostic
+    /// lifecycle count and does not establish a network cancellation.
+    pub fn unfinished_on_drop(&self) -> u64 {
+        self.unfinished_on_drop
+    }
+    /// Observations that reached retention age with no available terminal boundary.
+    /// A live HTTP stream can legitimately contribute to this count.
+    pub fn expired_without_finish(&self) -> u64 {
+        self.expired_without_finish
+    }
     /// Returns how many distinct reports were created by consuming Begin facts since
     /// activation. Includes records later evicted or expired; it is cumulative and is not the
     /// current retained-report count.
@@ -1797,9 +1886,8 @@ impl QualityCounters {
     pub fn ingress_dropped(&self) -> u64 {
         self.ingress_dropped
     }
-    /// Returns facts dropped when the producer's one immediate ingress try_lock could not
-    /// acquire the mutex. Producers do not wait or retry for diagnostic collection; these drops
-    /// also contribute to ingress_dropped.
+    /// Legacy count of losses caused by contending for an ingress mutex. The concurrent
+    /// ingress queue has no such rejection path and reports zero.
     pub fn ingress_lock_contended_dropped(&self) -> u64 {
         self.ingress_lock_contended_dropped
     }
@@ -1815,9 +1903,8 @@ impl QualityCounters {
     pub fn ingress_closed_rejected(&self) -> u64 {
         self.ingress_closed_rejected
     }
-    /// Returns fact submissions rejected because collection had failed, including a poisoned
-    /// ingress mutex. These do not contribute to ingress_dropped. It describes diagnostic
-    /// unavailability, not a transport failure count.
+    /// Returns fact submissions rejected because collection had failed. These rejections
+    /// are accounted separately from [`Self::ingress_dropped`].
     pub fn ingress_failed_rejected(&self) -> u64 {
         self.ingress_failed_rejected
     }
@@ -2080,8 +2167,7 @@ impl QualityFinding {
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum QualityDropReason {
-    /// The producer could not acquire the ingress mutex immediately and dropped its diagnostic
-    /// event instead of waiting.
+    /// Legacy reason for a diagnostic event dropped on ingress mutex contention.
     LockContended,
     /// The ingress queue already contained its configured maximum number of pending diagnostic
     /// events.
@@ -2113,13 +2199,15 @@ pub enum QualityEventKind {
     Association,
     /// Link from this report to a related parent report reference.
     Parent,
-    /// Final observation boundary. Losing it can leave the report active until expiration or
-    /// closure.
+    /// Final observation boundary. A reader can recover its original timestamp from the
+    /// accepted probe even when this queued event is lost.
     Finish,
     /// The HTTP version read from a successfully received response head.
     HttpVersion,
     /// A normal-heartbeat scheduled-to-observed delay fact.
     HeartbeatScheduleDelay,
+    /// TCP frame priority and replay contract.
+    TcpSendOptions,
 }
 /// Best-effort evidence for one event lost to contention or ingress capacity.
 ///
@@ -2481,8 +2569,8 @@ impl QualitySubscriptionOptions {
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum QualityGapScope {
-    /// Shared collector events were dropped because ingress was full or contended. The count is
-    /// collector-wide, independent of subscription filters.
+    /// Shared collector events were dropped at ingress. The count is collector-wide,
+    /// independent of subscription filters.
     Ingress,
     /// Updates for this receiver could not be queued. Shared collector reports may still retain
     /// the corresponding evidence.

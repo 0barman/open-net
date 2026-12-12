@@ -7,7 +7,7 @@
 //! mark cannot substitute for allocation counts or establish absence of leaks.
 
 #![cfg(test)]
-#![cfg(any(feature = "http-client", feature = "ws-client"))]
+#![cfg(any(feature = "http-client", feature = "ws-client", feature = "tcp-client"))]
 
 use super::*;
 use std::{hint::black_box, time::Instant as WallInstant};
@@ -64,8 +64,10 @@ impl Mode {
 fn protocol_and_operation() -> (QualityProtocol, QualityOperationKind) {
     if cfg!(feature = "http-client") {
         (QualityProtocol::Http, QualityOperationKind::HttpRequest)
-    } else {
+    } else if cfg!(feature = "ws-client") {
         (QualityProtocol::WebSocket, QualityOperationKind::WsRequest)
+    } else {
+        (QualityProtocol::Tcp, QualityOperationKind::TcpMessage)
     }
 }
 
@@ -99,6 +101,9 @@ fn assert_healthy(snapshot: &QualitySnapshot, expected: usize, mode: Mode) {
     assert_eq!(counters.drop_summaries_lost(), 0);
     assert_eq!(counters.orphan_events(), 0);
     assert_eq!(counters.records_expired(), 0);
+    assert_eq!(counters.unfinished_on_drop(), 0);
+    assert_eq!(counters.finish_recovered(), 0);
+    assert_eq!(counters.result_recovered(), 0);
     assert_eq!(counters.id_exhausted(), 0);
     assert!(!counters.saturated());
     let limits = QualityLimits::default();

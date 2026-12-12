@@ -1,10 +1,10 @@
 //! These tests run in isolated child processes because the registry is global.
 
 use super::{LogSubscription, LogType, OpenNetLogger, FAIL_NEXT_WORKER_SPAWN, SUBSCRIPTION_READS};
+use crate::common::log::test_support::in_isolated_process;
 use crate::{log_s, log_t, LogInfo};
 use std::error::Error;
 use std::io;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Barrier, Mutex};
@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const WAIT: Duration = Duration::from_secs(3);
-const CHILD: &str = "OPEN_NET_LOG_FAST_PATH_TEST_CHILD";
 
 #[track_caller]
 fn check(condition: bool, context: impl Into<String>) -> TestResult {
@@ -22,41 +21,6 @@ fn check(condition: bool, context: impl Into<String>) -> TestResult {
         let location = std::panic::Location::caller();
         Err(io::Error::other(format!("{location}: {}", context.into())).into())
     }
-}
-
-fn isolated(name: &str) -> TestResult<bool> {
-    if std::env::var(CHILD).ok().as_deref() == Some(name) {
-        return Ok(true);
-    }
-    let exact = format!("common::log::logger::fast_path_tests::{name}");
-    let mut child = Command::new(std::env::current_exe()?)
-        .args(["--exact", &exact, "--include-ignored", "--nocapture"])
-        .env(CHILD, name)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(io::ErrorKind::TimedOut, exact).into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = child.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    eprintln!("{stdout}{stderr}");
-    check(
-        output.status.success(),
-        format!("isolated {name} failed: {stderr}"),
-    )?;
-    check(
-        stdout.contains("1 passed"),
-        format!("isolated {name} did not run exactly one test"),
-    )?;
-    Ok(false)
 }
 
 fn subscribe(types: &[LogType]) -> TestResult<(LogSubscription, Receiver<LogInfo>)> {
@@ -101,7 +65,7 @@ fn verify_empty_without_reads(label: &str) -> TestResult {
 
 #[test]
 fn t12_empty_registry_avoids_read_lock_and_preserves_filtering() -> TestResult {
-    if !isolated("t12_empty_registry_avoids_read_lock_and_preserves_filtering")? {
+    if !in_isolated_process()? {
         return Ok(());
     }
     OpenNetLogger::clear_global_log_listener();
@@ -136,7 +100,7 @@ fn t12_empty_registry_avoids_read_lock_and_preserves_filtering() -> TestResult {
 
 #[test]
 fn t13_registration_drop_clear_and_old_handles_preserve_new_subscriptions() -> TestResult {
-    if !isolated("t13_registration_drop_clear_and_old_handles_preserve_new_subscriptions")? {
+    if !in_isolated_process()? {
         return Ok(());
     }
     for old_before_new in [false, true] {
@@ -212,7 +176,7 @@ fn t13_registration_drop_clear_and_old_handles_preserve_new_subscriptions() -> T
 
 #[test]
 fn invalid_capacity_is_rejected_before_worker_start_or_publication() -> TestResult {
-    if !isolated("invalid_capacity_is_rejected_before_worker_start_or_publication")? {
+    if !in_isolated_process()? {
         return Ok(());
     }
     for capacity in [0, 16_385, usize::MAX] {
@@ -341,7 +305,7 @@ impl Drop for Worker {
 
 #[test]
 fn t14_cross_thread_publication_clear_and_drop_are_ordered() -> TestResult {
-    if !isolated("t14_cross_thread_publication_clear_and_drop_are_ordered")? {
+    if !in_isolated_process()? {
         return Ok(());
     }
     let reader = Worker::start()?;
@@ -409,7 +373,7 @@ fn t14_cross_thread_publication_clear_and_drop_are_ordered() -> TestResult {
 #[test]
 #[ignore = "explicit isolated release diagnostic; report timings without throughput assertions"]
 fn p1_registry_check_release_diagnostic() -> TestResult {
-    if !isolated("p1_registry_check_release_diagnostic")? {
+    if !in_isolated_process()? {
         return Ok(());
     }
     check(!cfg!(debug_assertions), "diagnostic requires --release")?;
@@ -455,7 +419,7 @@ fn p1_registry_check_release_diagnostic() -> TestResult {
 
 #[test]
 fn t14_callback_unsubscribe_preserves_recursion_suppression() -> TestResult {
-    if !isolated("t14_callback_unsubscribe_preserves_recursion_suppression")? {
+    if !in_isolated_process()? {
         return Ok(());
     }
     let holder = Arc::new(Mutex::new(None::<LogSubscription>));

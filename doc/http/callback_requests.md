@@ -21,12 +21,9 @@ creates an HTTP client below initializes the example application's provider in
 until a client is built. Client creation requires a provider even for plain HTTP
 and otherwise returns `InvalidConfig` for `tls.provider`.
 
-The examples use OpenSSL through `rustls-openssl`, an application dependency.
-Another compatible rustls provider can replace it. Install a process provider
-once in the host application, or pass an explicit per-client provider. A library
-using open-net should accept the host's choice rather than install its own global
-provider. See [TLS providers](../tls.md) for build prerequisites, provider
-precedence and complete examples of both approaches.
+The host application can install a process-wide provider once or configure
+one per client. Libraries should respect the host's choice. See [TLS providers](../tls.md)
+for build requirements, provider precedence and examples of both approaches.
 
 Each Rust block is an independent `src/main.rs`; `cargo check` compiles it.
 Sending examples need a server at `http://127.0.0.1:8080` with the stated route.
@@ -449,7 +446,7 @@ pub trait HttpRequestTrait: Send + 'static {
 | --- | --- | --- |
 | `get_path` | Yes | Relative request path; read on attempts. Unsafe paths fail after acceptance and reach the terminal callback. |
 | `get_method` | Yes | Method for the request. |
-| `get_req_data` | No | Legacy textual body; defaults to empty String. |
+| `get_req_data` | No | Text body. Defaults to an empty `String`. |
 | `get_req_body` | No | Owned Bytes; default converts get_req_data(). If overridden, this is authoritative. Return equivalent data on each retry. |
 | `has_req_body` | No | Defaults false. Nonempty bytes are detected automatically. Return true to explicitly frame an empty body. |
 | `headers` | No | Owned per-request HeaderMap; empty by default. Invalid/transport-controlled headers fail at dispatch. |
@@ -763,7 +760,7 @@ An owned textual body; empty by default.
 
 ### Errors and behavior
 
-Legacy body provider. Default get_req_body converts this string into bytes. If get_req_body is overridden, that byte provider is authoritative.
+Provides the text body. The default `get_req_body` converts this string into bytes. Overriding `get_req_body` gives that method control over the bytes sent.
 
 ### Example
 

@@ -154,6 +154,7 @@ async fn check_writer_interruption(deadline: bool, urgent_followup: bool) -> Tes
     let mut writer = Box::pin(run_write_loop(
         sink,
         WriteLoopContext {
+            handshake: Default::default(),
             cancel_domain_gate: None,
             queue: source.clone(),
             urgent_queue: urgent.clone(),

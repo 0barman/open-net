@@ -14,8 +14,16 @@ pub mod network;
 pub mod quality;
 pub mod retry;
 pub mod subscription;
-#[cfg(any(feature = "ws-client", feature = "http-client"))]
+#[cfg(feature = "tcp-client")]
+pub mod tcp;
+#[cfg(any(
+    feature = "ws-client",
+    feature = "http-client",
+    feature = "tcp-client-tls"
+))]
 pub mod tls;
+#[cfg(any(feature = "ws-client", feature = "tcp-client-tls"))]
+pub(crate) mod tls_config;
 #[cfg(feature = "ws-client")]
 pub mod ws;
 

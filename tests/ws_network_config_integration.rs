@@ -7,7 +7,7 @@ use session::{session_options, SessionGuard};
 #[path = "support/tls.rs"]
 mod tls_support;
 
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use open_net::network::{
     ClientIdentity, NetworkConfig, ProxyAuthTransportPolicy, ProxyBasicAuth, ProxyConfig,
     RootCertificateMode, TlsConfig,
@@ -769,8 +769,8 @@ async fn repeated_mtls_connections_do_not_start_resuming_sessions() -> TestResul
                 }
                 let mut ws = accept_async(stream).await?;
                 while let Some(message) = ws.next().await {
-                    if message.is_err() || message.as_ref().is_ok_and(|message| message.is_close())
-                    {
+                    if message?.is_close() {
+                        ws.flush().await?;
                         break;
                     }
                 }

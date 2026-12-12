@@ -57,7 +57,7 @@ pub(crate) fn timestamp_millis() -> i64 {
 
 /// Queues a structured record for matching subscriptions without writing stdout,
 /// files, or a database. User callbacks execute on their subscription's thread.
-pub fn on_log(
+pub(crate) fn on_log(
     location: String,
     level: LogLevel,
     log_type: LogType,
@@ -78,24 +78,20 @@ pub fn on_log(
     });
 }
 
-#[doc(hidden)]
-#[macro_export]
 macro_rules! location {
     () => {{
         format!("{}:{}:{}", file!(), line!(), column!())
     }};
 }
 
-#[doc(hidden)]
-#[macro_export]
 macro_rules! internal_log {
     ($log_type:expr, $level:expr, $tag:expr, $first_field:expr $(, $value:expr)* $(,)?) => {{
         let log_type = $log_type;
         if $crate::OpenNetLogger::is_enabled(log_type) {
             let level = $level;
             if $crate::OpenNetLogger::is_enabled_for(log_type, level) {
-                let values = vec![$($crate::__serde_json::json!($value)),*];
-                $crate::__log::on_log(
+                let values = vec![$(::serde_json::json!($value)),*];
+                $crate::common::log::log_def::on_log(
                     $crate::location!(), level, log_type, $tag,
                     Some($first_field), Some(values),
                 );
@@ -107,7 +103,7 @@ macro_rules! internal_log {
         if $crate::OpenNetLogger::is_enabled(log_type) {
             let level = $level;
             if $crate::OpenNetLogger::is_enabled_for(log_type, level) {
-                $crate::__log::on_log(
+                $crate::common::log::log_def::on_log(
                     $crate::location!(), level, log_type, $tag, None, None,
                 );
             }
@@ -117,7 +113,6 @@ macro_rules! internal_log {
 
 /// Emits an Info record. Use `LogType::WSC; "function", "a|b", a, b` for a typed record.
 /// The legacy form without a type uses `LogType::Engine`.
-#[macro_export]
 macro_rules! log_t {
     ($log_type:expr; $($arg:expr),+ $(,)?) => {
         $crate::internal_log!($log_type, $crate::LogLevel::Info, $($arg),+)
@@ -129,7 +124,6 @@ macro_rules! log_t {
 
 /// Emits a Debug record. Use `LogType::WSC; "function", "a|b", a, b` for a typed record.
 /// The legacy form without a type uses `LogType::Engine`.
-#[macro_export]
 macro_rules! log_r {
     ($log_type:expr; $($arg:expr),+ $(,)?) => {
         $crate::internal_log!($log_type, $crate::LogLevel::Debug, $($arg),+)
@@ -142,22 +136,17 @@ macro_rules! log_r {
 /// Emits a Debug record. Use `LogType::WSC; "function", "a|b", a, b` for a typed record.
 /// The legacy form without a type uses `LogType::Engine`.
 /// Use `LogType::WSC, LogLevel::Key; "function"` for a key lifecycle record.
-#[macro_export]
 macro_rules! log_s {
     ($log_type:expr, $level:expr; $($arg:expr),+ $(,)?) => {
         $crate::internal_log!($log_type, $level, $($arg),+)
     };
-    ($log_type:expr; $($arg:expr),+ $(,)?) => {
-        $crate::internal_log!($log_type, $crate::LogLevel::Debug, $($arg),+)
-    };
-    ($($arg:expr),+ $(,)?) => {
-        $crate::internal_log!($crate::LogType::Engine, $crate::LogLevel::Debug, $($arg),+)
+    ($($args:tt)+) => {
+        $crate::log_r!($($args)+)
     };
 }
 
 /// Emits an Error record. Use `LogType::WSC; "function", "a|b", a, b` for a typed record.
 /// The legacy form without a type uses `LogType::Engine`.
-#[macro_export]
 macro_rules! log_e {
     ($log_type:expr; $($arg:expr),+ $(,)?) => {
         $crate::internal_log!($log_type, $crate::LogLevel::Error, $($arg),+)
@@ -166,6 +155,8 @@ macro_rules! log_e {
         $crate::internal_log!($crate::LogType::Engine, $crate::LogLevel::Error, $($arg),+)
     };
 }
+
+pub(crate) use {internal_log, location, log_e, log_r, log_s, log_t};
 
 #[macro_export]
 macro_rules! array_to_json_string {
@@ -225,13 +216,4 @@ macro_rules! impl_display_json {
             }
         )*
     };
-}
-
-#[macro_export]
-macro_rules! err {
-    ($err:expr) => {{
-        let error = $err;
-        $crate::log_e!("err", "error", $crate::__log::error_summary(&error));
-        error
-    }};
 }

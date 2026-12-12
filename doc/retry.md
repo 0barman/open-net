@@ -25,38 +25,24 @@ does not install the library's examples into that application.
 cargo run --manifest-path Cargo.toml --no-default-features --example retry_schedule
 ```
 
-## API migration map
+## Choosing a policy
 
-| Area | Source/API change | Usage and reference |
+| Operation | Policy | Configuration |
 | --- | --- | --- |
-| Shared retry types | New `open_net::api::retry` module; no separate crate or transport feature | [Schedules, settings and observations](#configure-a-schedule) |
-| Common imports | `Backoff`, `RetrySetting`, `RetryContext`, `RetryEvent`, `RetryObserver`, `RetryObserverHandle` and `RetryReport` move from `open_net::api::http` to `open_net::api::retry`; the old HTTP re-exports are removed | [HTTP migration table](http/retry.md#migration-from-the-previous-api) |
-| Exponential backoff | `Backoff::exponential(initial, max)` becomes `Backoff::exponential(initial, multiplier, max)`; use `2.0` for the previous doubling factor. `Backoff::Exponential` also gains the `multiplier` field | [Exponential construction](#backoffexponential) |
-| Backoff lookup | `Backoff::delay_for(ordinal)` now returns `Result<Duration, RetryConfigError>`; handle the result. Ordinal zero and sequence indices beyond the configured delays are errors; the last sequence delay is no longer repeated | [Delay lookup](#backoffdelay_for) |
-| Setting resolution | `RetrySetting::resolve(&default)` becomes `RetrySetting<P>::resolve(&default, disabled)`; pass the protocol's no-retry policy as the owned second argument | [Setting resolution](#retrysettingresolve) |
-| HTTP policy | `RetryPolicy` becomes `HttpRetryPolicy` composed with `RetrySchedule`; old count cap and compatibility setters removed | [HTTP migration table](http/retry.md#migration-from-the-previous-api) |
-| HTTP request configuration | Request builder, options and trait use one `RetrySetting<HttpRetryPolicy>`; duplicate retry_policy fields/setters removed | [Request settings](http/retry.md#request-settings-and-callback-adapters) |
-| HTTP completion/reporting | `HttpCompletion` gains a common report field/getter; `HttpResponse` and `NetError` gain optional report getters | [Completion](http/callback_requests.md#httpcompletionretry_report) |
-| HTTP classification/timeouts | Boolean predicate becomes a three-way classifier; timeouts live only in `HttpTimeouts`; Retry-After has Ignore/Respect | [HTTP classifier](http/retry.md#classify-a-business-response) |
-| WS message policy | `SendRetryPolicy` becomes `WsSendRetryPolicy`; `SendOptions.retry` becomes `retry_setting` | [WS migration table](websocket/retry.md#api-migration) |
-| WS defaults | `WebSocketClientConfig` gains separate default send/request policy fields and setters | [WS policy setup](websocket/retry.md#configure-policies-offline) |
-| WS logical requests | New factory, attempt context, operation options/builder/receipt/handle APIs; fixed `Request` remains single-attempt | [WS identity and lifecycle](websocket/retry.md#identity-delivery-and-lifecycle) |
-| WS task observers | `TaskSource` gains `RequestOperation(Arc<Metadata>)`; exhaustive external matches must handle the new variant | [WS migration table](websocket/retry.md#api-migration) |
-| WS timeout classification | New non-exhaustive `WsTimeoutPhase`, `NetError::ws_timeout_phase()` and `ErrorContext::ws_timeout_phase`; whole-attempt retry has its own opt-in switch | [WS timeout getter](websocket/retry.md#neterrorws_timeout_phase) |
-| WS RetryDecision name | Existing `open_net::ws::RetryDecision` still describes connection retry events; use `open_net::api::retry::RetryDecision` for classifiers | [WS imports](websocket/retry.md#api-migration) |
+| HTTP request | `HttpRetryPolicy` | [Request settings](http/retry.md#request-settings-and-callback-adapters) |
+| WebSocket message | `WsSendRetryPolicy` | [Write and replay settings](websocket/retry.md#configure-policies-offline) |
+| WebSocket request with a fresh ID per attempt | `WsRequestRetryPolicy` | [Request factory](websocket/retry.md#send-a-logical-request-with-a-factory) |
 
-HTTP request/result and consuming callback signatures remain unchanged. Request
-retry configuration, policy names and configuration struct literals require the
-source updates listed above. New API examples are complete programs in the linked
-guides; existing connection-retry policy semantics are retained.
+Use `open_net::api::retry::RetryDecision` for HTTP and WebSocket classifiers.
+WebSocket connection retries have a separate budget and report connection
+events through `open_net::ws::RetryDecision`.
 
 ## Attempt and delay rules
 
 `max_attempts` is a positive `u32` including the first attempt. The first attempt
-starts without a backoff delay. There is no legacy limit of 33 attempts. The SDK
-creates runtime state lazily; a large attempt limit does not allocate a delay
-vector. `Backoff::Sequence` requires exactly `max_attempts - 1` entries and never
-repeats the last entry. Zero delays are valid.
+starts immediately. The SDK creates runtime state lazily. Setting a large limit
+does not allocate a delay vector. `Backoff::Sequence` requires exactly
+`max_attempts - 1` entries and never repeats the last entry. Zero delays are valid.
 
 | Backoff | Delay before retry ordinal `n`, starting at one |
 | --- | --- |
@@ -618,7 +604,8 @@ The updated builder.
 
 ### Errors and behavior
 
-Validation occurs at `build()`. There is no clamping to the old 33-attempt limit.
+`build()` rejects a zero count and checks that any delay sequence contains
+exactly `count - 1` entries.
 
 ### Example
 
