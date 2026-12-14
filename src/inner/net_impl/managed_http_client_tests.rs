@@ -106,6 +106,28 @@ fn declaration_is_lazy_and_shutdown_releases_name_without_reopening_old_handles(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(test)]
+async fn shutdown_receipt_is_lazy_and_shared_by_waiters() -> TestResult {
+    let net = engine()?;
+    let managed = net.managed_http("receipt", config()?)?;
+    if managed.inner.finished.get().is_some() {
+        return Err("registration allocated a shutdown receipt".into());
+    }
+    let client = managed.get().await?;
+    if managed.inner.finished.get().is_some() {
+        return Err("initialization allocated a shutdown receipt".into());
+    }
+    tokio::time::timeout(WAIT, async {
+        tokio::try_join!(managed.shutdown(), managed.shutdown())
+    })
+    .await??;
+    if managed.inner.finished.get().is_none() || !client.inner.workers_joined() {
+        return Err("shutdown completed without a shared receipt or worker retirement".into());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(test)]
 async fn one_failed_initialization_round_is_shared_even_after_a_later_retry() -> TestResult {
     let net = engine()?;
     let managed = net.managed_http("rounds", config()?)?;

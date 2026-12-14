@@ -10,8 +10,10 @@ use tokio::time::{self, MissedTickBehavior};
 
 use super::monitor_runtime::{MonitorCompletion, MonitorInitialization, MonitorRuntime};
 use super::monitor_state::MonitorState;
+#[cfg(any(feature = "ws-client", test))]
+use super::network_status_snapshot::NetworkStatusSnapshot;
 use super::network_status_snapshot::{
-    NetworkPublication, NetworkStatusPublisher, NetworkStatusSnapshot, NetworkStatusSource,
+    NetworkPublication, NetworkStatusPublisher, NetworkStatusSource,
 };
 use super::platform::PlatformNetworkMonitor;
 use super::refresh_trigger::{request_refresh_or_stop, RefreshWorkOutcome};
@@ -196,7 +198,7 @@ impl InnerNetStatusClient {
 
     /// Observe ordered network facts without involving the public callback pool.
     /// Before initialization and after monitoring stops, the status is Unknown.
-    #[cfg_attr(not(any(feature = "ws-client", test)), allow(dead_code))]
+    #[cfg(any(feature = "ws-client", test))]
     // 订阅内部快照而不启动监控；尚无观测或停止后的状态为 None，表示未知。
     pub(crate) fn subscribe(&self) -> watch::Receiver<NetworkStatusSnapshot> {
         self.observations.subscribe()

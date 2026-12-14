@@ -32,7 +32,7 @@ external server.
 
 ```toml
 [dependencies]
-open-net = { version = "0.5.0", default-features = false, features = ["tcp-client", "quality-doctor"] }
+open-net = { version = "0.5.0-beta.1", default-features = false, features = ["tcp-client", "quality-doctor"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 ```
 

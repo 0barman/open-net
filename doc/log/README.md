@@ -76,8 +76,23 @@ Shared listener severity thresholds follow `Error`, `Warn`, `Key`, `Info`,
 and records whose level is None never enter a shared listener. The threshold
 defaults to Debug even though `LogLevel::default()` itself is Info.
 
-Exported `log_e!`, `log_t!`, `log_s!` and `log_r!` produce Error, Info, Debug and
-Debug records respectively. Their explicit-origin form is demonstrated below.
+The crate exports four macros at its root. All four use `LogType::Engine`
+when the origin is omitted. An explicit origin precedes the semicolon.
+
+| Macro | Default level | Example |
+| --- | --- | --- |
+| `oplog_e!` | Error | `open_net::oplog_e!("failed")` |
+| `oplog_t!` | Info | `open_net::oplog_t!(LogType::HTTP; "response", "status", 200)` |
+| `oplog_s!` | Debug | `open_net::oplog_s!(LogType::Engine, LogLevel::Key; "started")` |
+| `oplog_r!` | Debug | `open_net::oplog_r!("queued", "count", 2)` |
+
+Only `oplog_s!` accepts an explicit level. The first string is the tag.
+An optional second string lists field names separated by `|`, followed by
+their values in order. If serialization fails, the SDK emits an Error record
+tagged `oplog.serialization_error` without the failing data or error text.
+Application records share the listener pipeline with SDK records. A tag or
+origin alone does not identify a trusted producer.
+
 When no subscription needs an origin/level, macros skip evaluation of payload
 arguments. Another listener, including an owned listener that accepts all
 levels, can still require that evaluation. Do not put application side effects
@@ -183,7 +198,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |record| { let _ = sender.send(record); }),
         &[LogType::Engine],
     )?;
-    open_net::log_t!(LogType::Engine; "owned_logging_example", "message", "ready");
+    open_net::oplog_t!(LogType::Engine; "owned_logging_example", "message", "ready");
     let record = receiver.recv_timeout(Duration::from_secs(2))?;
     println!("{} {}", record.tag, record.content);
     drop(subscription);
@@ -335,7 +350,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |record| { let _ = sender.try_send(record); }),
         options,
     )?;
-    open_net::log_e!(LogType::Engine; "shared_logging_example", "message", "sample error");
+    open_net::oplog_e!(LogType::Engine; "shared_logging_example", "message", "sample error");
     let record = receiver.recv_timeout(Duration::from_secs(2))?;
     println!("{} {}", record.tag, record.content);
     println!("SDK drops: {:?}", subscription.drop_stats());
@@ -500,8 +515,10 @@ fn main() -> std::io::Result<()> {
     let options = LogSubscriptionOptions::new(&[LogType::Engine])
         .with_max_level(LogLevel::None);
     let subscription = OpenNetLogger::register_shared_log_listener(Box::new(|_| {}), options)?;
-    open_net::log_e!(LogType::Engine; "disabled_logging_example", "message", "filtered");
-    assert_eq!(subscription.drop_stats().queue_full, 0);
+    open_net::oplog_e!(LogType::Engine; "disabled_logging_example", "message", "filtered");
+    if subscription.drop_stats().queue_full != 0 {
+        return Err(std::io::Error::other("filtered record counted as a queue drop"));
+    }
     drop(subscription);
     Ok(())
 }
@@ -772,10 +789,11 @@ fn main() -> std::io::Result<()> {
         .with_max_record_bytes(1)
         .with_max_queued_bytes(1024);
     let subscription = OpenNetLogger::register_shared_log_listener(Box::new(|_| {}), options)?;
-    open_net::log_t!(LogType::Engine; "oversized_logging_example", "message", "too large");
+    open_net::oplog_t!(LogType::Engine; "oversized_logging_example", "message", "too large");
     let stats = subscription.drop_stats();
-    assert_eq!(stats.oversized, 1);
-    assert_eq!(subscription.dropped_count(), 0);
+    if stats.oversized != 1 || subscription.dropped_count() != 0 {
+        return Err(std::io::Error::other("incorrect oversized record accounting"));
+    }
     println!("Drop counters: {stats:?}");
     drop(subscription);
     Ok(())

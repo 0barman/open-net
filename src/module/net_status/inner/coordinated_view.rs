@@ -1,19 +1,63 @@
 //! Named views are mutated only while the shared source coordinator is locked.
 //! Their private mutex also permits cheap coherent reads without holding that lock.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::common::retirement::{ExecutionScope, WorkLease};
 use crate::common::CommonEngine;
-use crate::error::{ErrorKind, NetError};
+use crate::error::{ErrorKind, ErrorStage, NetError};
 use crate::net_status::{MonitorState, NetworkEvent, NetworkEventKind, NetworkSnapshot};
 use crate::subscription::{
     CallbackExecutor, EventPublication, EventPublisher, StatePublication, StatePublisher,
     StateSource,
 };
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use super::network_view::NetworkView;
 use crate::module::net_status::logging::Transition;
+
+const VIEW_LIMIT: usize = 1024;
+
+/// Each kind of observer has its own dispatch budget. A cancelled callback
+/// can still have a job in the engine pool, but no longer owns a reader slot.
+struct ViewCallbacks {
+    pool: Arc<dyn CallbackExecutor>,
+    slots: OnceLock<Arc<Semaphore>>,
+}
+
+impl ViewCallbacks {
+    fn new(pool: Arc<dyn CallbackExecutor>) -> Self {
+        Self {
+            pool,
+            slots: OnceLock::new(),
+        }
+    }
+}
+
+impl CallbackExecutor for ViewCallbacks {
+    fn ensure_ready(&self) -> crate::Result<()> {
+        self.pool.ensure_ready()
+    }
+
+    fn submit(&self, job: Box<dyn FnOnce() + Send>) -> crate::Result<()> {
+        self.pool.submit(job)
+    }
+
+    fn callback_permit(
+        &self,
+        _registration: Option<Arc<OwnedSemaphorePermit>>,
+    ) -> crate::Result<Option<Arc<OwnedSemaphorePermit>>> {
+        // Reserve once at conversion. Publications never compete for a
+        // second slot, and polling-only views never allocate this semaphore.
+        let slots = self
+            .slots
+            .get_or_init(|| Arc::new(Semaphore::new(VIEW_LIMIT)));
+        let permit = slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| NetError::from(ErrorKind::QueueFull).with_stage(ErrorStage::Dispatch))?;
+        Ok(Some(Arc::new(permit)))
+    }
+}
 
 pub(super) struct CoordinatedView {
     pub(super) view: NetworkView,
@@ -142,10 +186,13 @@ impl CoordinatedView {
         engine: Option<Arc<CommonEngine>>,
     ) -> Result<Self, NetError> {
         let view = NetworkView::new();
-        let quota = Arc::new(Semaphore::new(1024));
+        let quota = Arc::new(Semaphore::new(VIEW_LIMIT));
         let (invalidated, _) = watch::channel(0);
-        let (publisher, source) =
-            StateSource::new_arc(Arc::new(view.snapshot.clone()), executor.clone(), 1024)?;
+        let (publisher, source) = StateSource::new_arc(
+            Arc::new(view.snapshot.clone()),
+            Arc::new(ViewCallbacks::new(executor.clone())),
+            VIEW_LIMIT,
+        )?;
         Ok(Self {
             view,
             source_revision: 0,
@@ -154,7 +201,7 @@ impl CoordinatedView {
             publisher,
             source,
             events: Vec::new(),
-            executor,
+            executor: Arc::new(ViewCallbacks::new(executor)),
             quota,
             invalidation_epoch: 0,
             invalidated,

@@ -413,14 +413,13 @@ impl OpenNetInner {
         self.common_engine.post(async move {
             let creation_context = network_status.clone();
             let created = match tokio::task::spawn_blocking(move || {
-                #[cfg(feature = "quality-doctor")]
-                {
-                    crate::module::http::http_client_inner::create_http_client_with_quality(
-                        name, config, creation_context, quality,
-                    )
-                }
-                #[cfg(not(feature = "quality-doctor"))]
-                crate::module::http::http_client_inner::create_http_client(name, config, creation_context)
+                crate::module::http::http_client_inner::create_http_client(
+                    name,
+                    Arc::new(config),
+                    creation_context,
+                    #[cfg(feature = "quality-doctor")]
+                    quality,
+                )
             })
             .await
             {

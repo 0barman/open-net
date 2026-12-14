@@ -27,6 +27,16 @@ pub(crate) use source::{StatePublication, StatePublisher, StateSource};
 pub(crate) trait CallbackExecutor: Send + Sync + 'static {
     fn ensure_ready(&self) -> Result<()>;
     fn submit(&self, job: Box<dyn FnOnce() + Send + 'static>) -> Result<()>;
+
+    /// Unless the owner has a separate dispatch budget, queued callbacks
+    /// retain the registration permit until their last job retires.
+    #[cfg(feature = "net-status")]
+    fn callback_permit(
+        &self,
+        registration: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<Option<Arc<tokio::sync::OwnedSemaphorePermit>>> {
+        Ok(registration)
+    }
 }
 pub(crate) trait SubscriptionControl: Send + Sync {
     fn is_active(&self) -> bool;

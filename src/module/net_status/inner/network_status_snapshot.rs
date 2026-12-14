@@ -23,6 +23,7 @@ use crate::subscription::{
 use crate::subscription::StateReceiver;
 use tokio::sync::watch;
 
+#[cfg(any(feature = "ws-client", test))]
 /// Only SDK-owned WebSocket tasks consume this projection. Its revision keeps
 /// the existing reachability-only semantics; loss history comes from the full snapshot.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -37,6 +38,7 @@ struct SourceState {
     revision: u64,
     loss_epoch: u64,
     snapshot: Arc<NetworkSnapshot>,
+    #[cfg(any(feature = "ws-client", test))]
     gating: NetworkStatusSnapshot,
     publication_error: Option<NetError>,
     views: Vec<Weak<Mutex<CoordinatedView>>>,
@@ -48,6 +50,7 @@ struct SourceState {
 #[derive(Clone)]
 pub(super) struct NetworkStatusSource {
     state: Arc<Mutex<SourceState>>,
+    #[cfg(any(feature = "ws-client", test))]
     sender: watch::Sender<NetworkStatusSnapshot>,
     facts: watch::Sender<NetworkSnapshot>,
     failure: watch::Sender<Option<NetError>>,
@@ -168,6 +171,7 @@ impl NetworkStatusSource {
         });
         let (publisher, observations) =
             StateSource::new_arc(snapshot.clone(), executor, max_subscriptions)?;
+        #[cfg(any(feature = "ws-client", test))]
         let (sender, _) = watch::channel(NetworkStatusSnapshot::default());
         let (facts, _) = watch::channel((*snapshot).clone());
         let (failure, _) = watch::channel(None);
@@ -178,11 +182,13 @@ impl NetworkStatusSource {
                 revision: 0,
                 loss_epoch: 0,
                 snapshot,
+                #[cfg(any(feature = "ws-client", test))]
                 gating: NetworkStatusSnapshot::default(),
                 publication_error: None,
                 views: Vec::new(),
                 last_sample_id: 0,
             })),
+            #[cfg(any(feature = "ws-client", test))]
             sender,
             facts,
             failure,
@@ -195,7 +201,7 @@ impl NetworkStatusSource {
         self.retirement = Some(retirement);
         self
     }
-    #[cfg_attr(not(any(feature = "ws-client", test)), allow(dead_code))]
+    #[cfg(any(feature = "ws-client", test))]
     pub(super) fn subscribe(&self) -> watch::Receiver<NetworkStatusSnapshot> {
         self.sender.subscribe()
     }
@@ -325,6 +331,7 @@ impl NetworkStatusSource {
         // lock is held. Shutdown can then never overtake a prepared publication
         // paused on a caller thread before dispatch or task submission.
         let work = self.retirement.as_ref().map(|work| work.register());
+        #[cfg(any(feature = "ws-client", test))]
         let gating = if state.gating.status != next.reachability {
             let revision = match increment(state.gating.revision) {
                 Ok(revision) => revision,
@@ -354,6 +361,7 @@ impl NetworkStatusSource {
         state.revision = next.revision;
         state.loss_epoch = next.loss_epoch;
         let retired = std::mem::replace(&mut state.snapshot, next);
+        #[cfg(any(feature = "ws-client", test))]
         if let Some(gating) = gating {
             state.gating = gating;
             // Preserve the existing internal gate commit timing. This watch is never
@@ -387,6 +395,7 @@ impl NetworkStatusSource {
         state.active = false;
         state.publication_error = Some(error.clone());
         self.failure.send_replace(Some(error.clone()));
+        #[cfg(any(feature = "ws-client", test))]
         if state.gating.status.is_some() {
             // On exhaustion there is no next version. Revoke the internal fact without
             // wrapping its counter; the public observation ends explicitly with an error.

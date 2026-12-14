@@ -2099,6 +2099,13 @@ Keep a `StateReceiver` or `Subscription` alive for as long as updates are useful
 | `stop()` the client | Retains both polling and callback subscriptions for restart. |
 | `shutdown()` the client | Publishes final `Closed`, then subscriptions terminate. It does not await application callback work. |
 
+Each named view has separate budgets for active registrations and callback
+dispatch, each with 1,024 state slots and 1,024 event slots. Cancelling a
+callback immediately frees its registration for a new receiver. A queued
+or running job retains its dispatch slot until it exits. If all dispatch
+slots of that kind are occupied, installing another callback returns
+`QueueFull` at `Dispatch`. Polling receivers do not need dispatch slots.
+
 The callback closure runs synchronously even though its scheduling is asynchronous.
 If it spawns its own work, `close()` does not wait for that separate application
 work. Never poll any subscription's `close()` from a synchronous subscription

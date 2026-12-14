@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::inner_net_status_client::InnerNetStatusClient;
+#[cfg(feature = "ws-client")]
 use super::network_status_snapshot::NetworkStatusSnapshot;
 use crate::common::CommonEngine;
 use crate::error::{ErrorKind, NetError, NetworkMonitorPhase};
@@ -21,6 +22,7 @@ pub struct NetworkStatusContext {
     service: Weak<SharedNetworkService>,
     facts: watch::Receiver<NetworkSnapshot>,
     failure: watch::Receiver<Option<NetError>>,
+    #[cfg(feature = "ws-client")]
     gate: watch::Receiver<NetworkStatusSnapshot>,
 }
 impl std::fmt::Debug for NetworkStatusContext {
@@ -120,6 +122,7 @@ impl NetworkStatusContext {
     pub(crate) fn subscribe_failure(&self) -> watch::Receiver<Option<NetError>> {
         self.failure.clone()
     }
+    #[cfg(feature = "ws-client")]
     pub(crate) fn subscribe_gate(&self) -> watch::Receiver<NetworkStatusSnapshot> {
         self.gate.clone()
     }
@@ -313,6 +316,7 @@ impl SharedNetworkService {
             service: Arc::downgrade(self),
             facts: self.inner.subscribe_facts(),
             failure: self.inner.subscribe_failure(),
+            #[cfg(feature = "ws-client")]
             gate: self.inner.subscribe(),
         }
     }
