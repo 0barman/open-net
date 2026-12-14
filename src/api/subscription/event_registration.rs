@@ -528,13 +528,14 @@ impl<T> EventRegistration<T> {
             )
         };
         let (queue, error, callback, driver, executor, permit, receive, close, detach) = retired;
+        drop(permit);
         // Detach is already committed. Do not make its producer notification
         // depend on a queued value's or callback capture's destructor returning.
         self.receiver_closed.notify_waiters();
         if let Some(detach) = detach {
             detach();
         }
-        drop((queue, error, callback, driver, executor, permit));
+        drop((queue, error, callback, driver, executor));
         self.capacity_available.notify_waiters();
         if let Some(waker) = receive {
             waker.wake();
@@ -657,6 +658,8 @@ impl<T: Send + Sync + 'static> EventRegistration<T> {
         let callback: Arc<Callback<T>> = Arc::new(callback);
         let weak = Arc::downgrade(self);
         let permit = lock(&self.state).permit.clone();
+        #[cfg(feature = "net-status")]
+        let permit = executor.callback_permit(permit)?;
         let driver: Arc<Driver> = Arc::new(move || {
             let weak = weak.clone();
             let abandoned = weak.clone();

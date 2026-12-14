@@ -400,25 +400,43 @@ async fn local_close_with_silent_peer_reports_close_timeout_to_callers_and_event
     peer.release()?;
     let error = bounded(events.session.close())
         .await?
-        .expect_err("silent peer acknowledged Close");
-    assert_eq!(error.kind(), ErrorKind::TimedOut);
-    assert_eq!(error.context().stage, Some(ErrorStage::Close));
+        .err()
+        .ok_or("silent peer acknowledged Close")?;
+    check(error.kind() == ErrorKind::TimedOut, "wrong timeout kind")?;
+    check(
+        error.context().stage == Some(ErrorStage::Close),
+        "wrong timeout stage",
+    )?;
     let event = next(&mut events).await?;
     let Kind::Disconnected { connection, end } = &event.kind else {
         return Err("local close omitted Disconnected".into());
     };
     same_connection(&initial, connection)?;
-    assert_eq!(sequence + 1, event.sequence);
-    assert_eq!(end.reason, TerminationReason::IoFailure);
-    assert!(end.peer_close.is_none());
+    check(
+        sequence.checked_add(1) == Some(event.sequence),
+        "missing close event",
+    )?;
+    check(
+        end.reason == TerminationReason::IoFailure,
+        "wrong timeout reason",
+    )?;
+    check(
+        end.peer_close.is_none(),
+        "silent peer produced a close frame",
+    )?;
     let physical = end.error.as_ref().ok_or("physical close timeout missing")?;
-    assert_eq!(physical.kind(), error.kind());
-    assert_eq!(physical.context().stage, error.context().stage);
+    check(
+        physical.kind() == error.kind() && physical.context().stage == error.context().stage,
+        "physical close error disagrees with the caller",
+    )?;
     let terminal = closed(&mut events, event.sequence)
         .await?
-        .expect_err("silent close succeeded");
-    assert_eq!(terminal.kind(), error.kind());
-    assert_eq!(terminal.context().stage, error.context().stage);
+        .err()
+        .ok_or("silent close succeeded")?;
+    check(
+        terminal.kind() == error.kind() && terminal.context().stage == error.context().stage,
+        "terminal close error disagrees with the caller",
+    )?;
     peer.stop().await?;
     bounded(net.destroy_ws_client("close-details-local")).await??;
     Ok(())
@@ -446,29 +464,48 @@ async fn local_close_waits_for_the_peer_and_publishes_one_shared_handshake_resul
     let session = bounded(client.connect(options(&peer.url, false))).await??;
     let first = session.close_with(open_net::ws::CloseFrame::new(1000, "first")?);
     let mut first = std::pin::pin!(first);
-    assert!(futures::poll!(&mut first).is_pending());
+    check(
+        futures::poll!(&mut first).is_pending(),
+        "close completed before send",
+    )?;
     peer.release()?;
     let frame = bounded(request)
         .await??
         .ok_or("first Close lacked its payload")?;
-    assert_eq!(u16::from(frame.code), 1000);
-    assert_eq!(frame.reason.as_str(), "first");
+    check(
+        u16::from(frame.code) == 1000 && frame.reason.as_str() == "first",
+        "unexpected initial close payload",
+    )?;
     let mut later =
         std::pin::pin!(session.close_with(open_net::ws::CloseFrame::new(1001, "later")?));
     let mut observer = std::pin::pin!(session.closed());
-    assert!(futures::poll!(&mut first).is_pending());
-    assert!(futures::poll!(&mut later).is_pending());
-    assert!(futures::poll!(&mut observer).is_pending());
+    check(
+        futures::poll!(&mut first).is_pending(),
+        "first close completed before reply",
+    )?;
+    check(
+        futures::poll!(&mut later).is_pending(),
+        "later close completed before reply",
+    )?;
+    check(
+        futures::poll!(&mut observer).is_pending(),
+        "observer completed before reply",
+    )?;
     peer.release()?;
     let (a, b, c) = bounded(async { tokio::join!(first, later, observer) }).await?;
     for end in [a?, b?, c?] {
-        assert_eq!(end.reason, TerminationReason::LocalClose);
+        check(
+            end.reason == TerminationReason::LocalClose,
+            "expected a local close",
+        )?;
         let close = end
             .last_connection
             .and_then(|connection| connection.peer_close)
             .ok_or("successful close omitted the peer reply")?;
-        assert_eq!(close.code, Some(1000));
-        assert_eq!(close.reason, "first");
+        check(
+            close.code == Some(1000) && close.reason == "first",
+            "close waiters did not receive the original payload",
+        )?;
     }
     peer.finish().await?;
     net.shutdown().await?;
@@ -496,16 +533,20 @@ async fn cancelling_a_pending_close_releases_the_session_before_its_deadline() -
         .await?;
     let session = bounded(client.connect(options(&peer.url, false))).await??;
     let mut close = std::pin::pin!(session.close());
-    assert!(futures::poll!(&mut close).is_pending());
+    check(
+        futures::poll!(&mut close).is_pending(),
+        "close completed before cancellation",
+    )?;
     peer.release()?;
     bounded(request).await??;
-    assert!(session.cancel());
+    check(session.cancel(), "pending close was not cancelled")?;
     let (caller, observer) = bounded(async { tokio::join!(close, session.closed()) }).await?;
     for result in [caller, observer] {
-        assert_eq!(
-            result.expect_err("cancelled handshake succeeded").kind(),
-            ErrorKind::Cancelled
-        );
+        let error = result.err().ok_or("cancelled handshake succeeded")?;
+        check(
+            error.kind() == ErrorKind::Cancelled,
+            "wrong cancellation error",
+        )?;
     }
     peer.stop().await?;
     net.shutdown().await?;
@@ -526,11 +567,21 @@ async fn tcp_eof_after_local_close_without_reply_is_a_close_stage_error() -> Tes
     peer.release()?;
     let error = bounded(session.close())
         .await?
-        .expect_err("TCP EOF counted as Close");
+        .err()
+        .ok_or("TCP EOF counted as Close")?;
     bounded(request).await??;
-    assert_eq!(error.context().stage, Some(ErrorStage::Close));
-    assert_eq!(error.context().io_end, Some(IoEndKind::UnexpectedEof));
-    assert!(error.context().peer_close.is_none());
+    check(
+        error.context().stage == Some(ErrorStage::Close),
+        "wrong EOF stage",
+    )?;
+    check(
+        error.context().io_end == Some(IoEndKind::UnexpectedEof),
+        "wrong EOF reason",
+    )?;
+    check(
+        error.context().peer_close.is_none(),
+        "EOF produced a close frame",
+    )?;
     peer.finish().await?;
     net.shutdown().await?;
     Ok(())

@@ -28,7 +28,7 @@ Add the application dependencies below. The selected provider has
 
 ```toml
 [dependencies]
-open-net = { version = "0.5.0", default-features = false, features = ["tcp-client-tls"] }
+open-net = { version = "0.5.0-beta.1", default-features = false, features = ["tcp-client-tls"] }
 rustls-openssl = { version = "0.4.2", default-features = false, features = ["tls12"] }
 tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
 ```

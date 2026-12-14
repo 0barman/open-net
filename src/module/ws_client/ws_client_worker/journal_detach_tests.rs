@@ -3,7 +3,9 @@ use crate::module::ws_client::test_support::{check, check_eq, test_error, TestRe
 use crate::ws::{
     BackoffConfig, ConnectionEventKind, ConnectionState, JournalOptions, ReconnectPolicy,
 };
+use futures_util::SinkExt;
 use std::sync::atomic::AtomicUsize;
+use tokio_tungstenite::tungstenite::Message;
 
 async fn next_history(
     worker: &mut WSClientWorker,
@@ -29,9 +31,6 @@ async fn native_journal_detach_releases_retry_admission_in_the_actual_worker() -
         let address = listener.local_addr()?;
         let accepts = Arc::new(AtomicUsize::new(0));
         let observed_accepts = accepts.clone();
-        let release = CancellationToken::new();
-        let _release_on_exit = release.clone().drop_guard();
-        let released = release.clone();
         let server = tokio::spawn(async move {
             let (first, _) = listener.accept().await?;
             observed_accepts.fetch_add(1, Ordering::SeqCst);
@@ -48,9 +47,12 @@ async fn native_journal_detach_releases_retry_admission_in_the_actual_worker() -
             )?;
             let (second, _) = listener.accept().await?;
             observed_accepts.fetch_add(1, Ordering::SeqCst);
-            let socket = tokio_tungstenite::accept_async(second).await?;
-            released.cancelled().await;
-            drop(socket);
+            let mut socket = tokio_tungstenite::accept_async(second).await?;
+            let Some(Message::Close(_)) = socket.next().await.transpose()? else {
+                return Err(test_error("retry peer did not receive a Close frame"));
+            };
+            // Reading Close queues tungstenite's reply.
+            socket.flush().await?;
             Ok::<(), crate::module::ws_client::test_support::TestError>(())
         });
         let (_inner, mut worker) =
@@ -195,7 +197,6 @@ async fn native_journal_detach_releases_retry_admission_in_the_actual_worker() -
         check_eq!(established, 1)?;
         check_eq!(closed, 1)?;
         check_eq!(sequence, 6)?;
-        release.cancel();
         tokio::time::timeout(Duration::from_secs(3), server).await???;
     }
     Ok(())

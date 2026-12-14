@@ -1,7 +1,9 @@
 use super::*;
 use crate::module::ws_client::test_support::{check, check_eq, test_error, TestResult};
 use crate::ws::{ConnectionEventKind, ConnectionState, JournalOptions};
+use futures_util::SinkExt;
 use std::task::Poll;
+use tokio_tungstenite::tungstenite::Message;
 
 #[tokio::test]
 async fn actual_worker_commits_matching_history_and_state_then_closes_before_cleanup() -> TestResult
@@ -14,11 +16,13 @@ async fn actual_worker_commits_matching_history_and_state_then_closes_before_cle
         let released = release.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await?;
-            let socket = tokio_tungstenite::accept_async(stream).await?;
-            // Hold the live socket without replying to Close. Closing must become
-            // visible before the client's bounded graceful cleanup completes.
+            let mut socket = tokio_tungstenite::accept_async(stream).await?;
+            let Some(Message::Close(_)) = socket.next().await.transpose()? else {
+                return Err(test_error("lifecycle peer did not receive a Close frame"));
+            };
+            // Flush the queued reply only after the test has observed Closing.
             released.cancelled().await;
-            drop(socket);
+            socket.flush().await?;
             Ok::<(), crate::module::ws_client::test_support::TestError>(())
         });
         let (_inner, mut worker) =
@@ -102,6 +106,7 @@ async fn actual_worker_commits_matching_history_and_state_then_closes_before_cle
             futures::poll!(wait_connected.as_mut()),
             Poll::Pending
         ))?;
+        release.cancel();
         check_eq!(
             tokio::time::timeout(Duration::from_secs(3), closing).await?,
             shutdown
@@ -147,7 +152,6 @@ async fn actual_worker_commits_matching_history_and_state_then_closes_before_cle
             vec!["started", "established", "disconnected", "closed"]
         )?;
         check!(history.recv().await?.is_none())?;
-        release.cancel();
         tokio::time::timeout(Duration::from_secs(3), server).await???;
     }
     Ok(())

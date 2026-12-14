@@ -255,8 +255,10 @@ impl<T> Registration<T> {
         }
         let (initial, error, callback, driver, executor, permit, receive, close, lifetime) =
             retired;
+        // A captured value may itself subscribe again from its destructor.
+        drop(permit);
         drop(lifetime);
-        drop((initial, error, callback, driver, executor, permit));
+        drop((initial, error, callback, driver, executor));
         if let Some(waker) = receive {
             waker.wake();
         }
@@ -355,6 +357,8 @@ impl<T: Clone + Send + Sync + 'static> Registration<T> {
             .permit
             .clone()
             .ok_or_else(|| NetError::from(ErrorKind::Closed))?;
+        #[cfg(feature = "net-status")]
+        let permit = executor.callback_permit(Some(permit))?;
         let driver: Arc<Driver> = Arc::new(move || {
             let weak = weak.clone();
             let abandoned = weak.clone();

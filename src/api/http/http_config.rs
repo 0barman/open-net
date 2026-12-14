@@ -863,7 +863,9 @@ impl HttpClientConfig {
         for name in request_headers.keys() {
             merged.remove(name);
             for value in request_headers.get_all(name) {
-                merged.append(name.clone(), value.clone());
+                merged
+                    .try_append(name.clone(), value.clone())
+                    .map_err(|_| invalid_config("headers"))?;
             }
         }
         Ok(merged)

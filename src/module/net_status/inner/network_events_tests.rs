@@ -277,12 +277,12 @@ impl CallbackExecutor for HeldExecutor {
 }
 impl HeldExecutor {
     #[cfg(test)]
-    fn run(&self) {
+    fn run(&self) -> TestResult {
         loop {
-            let job = self.0.lock().unwrap().pop_front();
+            let job = self.0.lock().map_err(NetError::from_poison)?.pop_front();
             match job {
                 Some(job) => job(),
-                None => break,
+                None => return Ok(()),
             }
         }
     }
@@ -318,11 +318,83 @@ fn callbacks_are_serial_ordered_and_can_reenter_the_source() -> TestResult {
     publisher
         .prepare_observation(NetworkStatus::Available, None)?
         .dispatch()?;
-    executor.run();
+    executor.run()?;
     let calls = calls.lock().map_err(NetError::from_poison)?;
     check(
         calls.len() == 3 && calls.windows(2).all(|pair| pair[1] == pair[0] + 1),
         "callback dropped or reordered an event",
+    )
+}
+
+#[test]
+fn cancelled_view_jobs_remain_bounded_without_holding_reader_slots() -> TestResult {
+    use crate::error::ErrorStage;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let executor = Arc::new(HeldExecutor::default());
+    let source = NetworkStatusSource::for_test()?;
+    let view = source.new_view(executor.clone(), None)?;
+    let states = view.source()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut subscriptions = Vec::new();
+    for _ in 0..1024 {
+        let count = calls.clone();
+        let state = states.subscribe_committed()?.into_callback(move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+        })?;
+        let count = calls.clone();
+        let event = view
+            .subscribe_events(options(1))?
+            .into_callback(move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })?;
+        subscriptions.push((state, event));
+    }
+    check(
+        matches!(states.subscribe_committed(), Err(e) if e.kind() == ErrorKind::SubscriptionLimitReached)
+            && matches!(view.subscribe_events(options(1)), Err(e) if e.kind() == ErrorKind::SubscriptionLimitReached),
+        "active callbacks did not count toward their registration limits",
+    )?;
+    for (state, event) in subscriptions {
+        check(
+            state.unsubscribe() && !state.unsubscribe(),
+            "state cancellation lost",
+        )?;
+        drop(event);
+    }
+    // Both registration budgets are free, even with every dispatch slot busy.
+    let state = states.subscribe_committed()?;
+    let event = view.subscribe_events(options(1))?;
+    for result in [
+        state.into_callback(|_, _| {}),
+        event.into_callback(|_, _| {}),
+    ] {
+        check(
+            matches!(result, Err(e) if e.kind() == ErrorKind::QueueFull
+                && e.context().stage == Some(ErrorStage::Dispatch)),
+            "queued jobs exceeded the view's dispatch budget",
+        )?;
+    }
+    check(
+        executor.0.lock().map_err(NetError::from_poison)?.len() == 2048,
+        "rejected callback reached the executor",
+    )?;
+    let state = states.subscribe_committed()?;
+    let event = view.subscribe_events(options(1))?;
+    executor.run()?;
+    check(calls.load(Ordering::SeqCst) == 0, "cancelled callback ran")?;
+    let count = calls.clone();
+    let _state = state.into_callback(move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+    })?;
+    let count = calls.clone();
+    let _event = event.into_callback(move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+    })?;
+    executor.run()?;
+    check(
+        calls.load(Ordering::SeqCst) == 2,
+        "replacement callbacks did not run",
     )
 }
 

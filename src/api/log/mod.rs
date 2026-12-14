@@ -5,6 +5,7 @@ mod log_info;
 mod log_level;
 mod log_type;
 mod logger;
+mod macros;
 mod options;
 
 pub use listener::{LogListener, SharedLogListener};

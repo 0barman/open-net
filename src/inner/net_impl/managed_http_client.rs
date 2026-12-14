@@ -8,7 +8,7 @@ use crate::net_status::NetworkStatusContext;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use tokio::sync::watch;
 
 type Registry = Mutex<HashMap<String, HttpClientSlot>>;
@@ -86,12 +86,12 @@ pub(crate) struct ManagedHttpClientInner {
     log_id: u64,
     reported_failures: AtomicU8,
     name: String,
-    config: HttpClientConfig,
+    config: Arc<HttpClientConfig>,
     engine: Weak<CommonEngine>,
     registry: Weak<Registry>,
     context: NetworkStatusContext,
     state: Mutex<State>,
-    finished: Completion<()>,
+    finished: OnceLock<Completion<()>>,
     #[cfg(test)]
     creation_hook: Mutex<Option<Arc<dyn Fn() -> Outcome<()> + Send + Sync>>>,
     #[cfg(test)]
@@ -120,7 +120,7 @@ impl OpenNetInner {
             log_id: NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed),
             reported_failures: AtomicU8::new(0),
             name: name.clone(),
-            config,
+            config: Arc::new(config),
             engine: Arc::downgrade(&self.common_engine),
             registry: Arc::downgrade(&self.http_clients),
             context: self.network_status.context(),
@@ -128,7 +128,7 @@ impl OpenNetInner {
                 closed: false,
                 phase: Phase::Idle,
             }),
-            finished: Completion::new(),
+            finished: OnceLock::new(),
             #[cfg(test)]
             creation_hook: Mutex::new(None),
             #[cfg(test)]
@@ -292,7 +292,7 @@ impl ManagedHttpClientInner {
 
     pub(crate) async fn shutdown(self: &Arc<Self>) -> Outcome<()> {
         self.begin_shutdown();
-        self.finished.wait().await
+        self.finished.get_or_init(Completion::new).wait().await
     }
 
     fn complete_creation(
@@ -397,7 +397,7 @@ impl ManagedHttpClientInner {
         // A failure without confirmed worker retirement is observable, but does
         // not release the name for a potentially overlapping new client.
         let succeeded = result.is_ok();
-        if self.finished.finish(result) {
+        if self.finished.get_or_init(Completion::new).finish(result) {
             crate::log_s!(crate::LogType::HTTP, crate::LogLevel::Key; "http.managed.finish_shutdown", "client_id|retired|succeeded", self.log_id, retired, succeeded);
         }
     }
@@ -422,17 +422,11 @@ impl Creation {
             if self.owner.with_state(|state| state.closed) || self.owner.context.is_closed() {
                 return Err(closed());
             }
-            #[cfg(not(feature = "quality-doctor"))]
             let client = crate::module::http::http_client_inner::create_http_client(
                 self.owner.name.clone(),
-                self.owner.config.clone(),
+                Arc::clone(&self.owner.config),
                 self.owner.context.clone(),
-            )?;
-            #[cfg(feature = "quality-doctor")]
-            let client = crate::module::http::http_client_inner::create_http_client_with_quality(
-                self.owner.name.clone(),
-                self.owner.config.clone(),
-                self.owner.context.clone(),
+                #[cfg(feature = "quality-doctor")]
                 self.owner.quality.clone(),
             )?;
             #[cfg(test)]

@@ -14,7 +14,7 @@ Use a raw connection when the application owns socket I/O and framing. Use a man
 
 ```toml
 [dependencies]
-open-net = { version = "0.5.0", default-features = false, features = ["tcp-client"] }
+open-net = { version = "0.5.0-beta.1", default-features = false, features = ["tcp-client"] }
 tokio = { version = "1", features = ["io-util", "macros", "rt"] } # For the echo example below.
 ```
 
@@ -174,7 +174,7 @@ Enable `tcp-client-tls` and select a [provider](tls.md#build-requirements) in th
 
 ```toml
 [dependencies]
-open-net = { version = "0.5.0", default-features = false, features = ["tcp-client-tls"] }
+open-net = { version = "0.5.0-beta.1", default-features = false, features = ["tcp-client-tls"] }
 rustls-openssl = { version = "0.4.2", default-features = false, features = ["tls12"] }
 ```
 

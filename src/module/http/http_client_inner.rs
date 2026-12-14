@@ -108,30 +108,13 @@ fn provider_failure_log(operation: &'static str, reason: &'static str) {
     crate::log_e!(crate::LogType::HTTP; "http.provider_failure_log", "operation|reason", operation, reason);
 }
 
-#[cfg(not(feature = "quality-doctor"))]
 pub(crate) fn create_http_client(
     thread_name: String,
-    config: HttpClientConfig,
+    config: Arc<HttpClientConfig>,
     context: NetworkStatusContext,
+    #[cfg(feature = "quality-doctor")] quality: QualityContext,
 ) -> Result<HttpClient, NetError> {
-    let threads = context.common_engine()?.resource_threads();
-    Ok(HttpClient {
-        inner: HttpClientInner::new_with_thread_registry(
-            thread_name,
-            config,
-            Some(context),
-            Some(threads),
-        )?,
-    })
-}
-
-#[cfg(feature = "quality-doctor")]
-pub(crate) fn create_http_client_with_quality(
-    thread_name: String,
-    config: HttpClientConfig,
-    context: NetworkStatusContext,
-    quality: QualityContext,
-) -> Result<HttpClient, NetError> {
+    #[cfg(feature = "quality-doctor")]
     if config.has_standalone_quality_doctor() {
         return Err(NetError::config(
             "http.quality_doctor",
@@ -145,6 +128,7 @@ pub(crate) fn create_http_client_with_quality(
             config,
             Some(context),
             Some(threads),
+            #[cfg(feature = "quality-doctor")]
             Some(quality),
         )?,
     })
@@ -828,20 +812,11 @@ impl HttpClientInner {
         config: HttpClientConfig,
         context: Option<NetworkStatusContext>,
     ) -> Result<Arc<Self>, NetError> {
-        Self::new_with_thread_registry(thread_name, config, context, None)
-    }
-
-    fn new_with_thread_registry(
-        thread_name: String,
-        config: HttpClientConfig,
-        context: Option<NetworkStatusContext>,
-        threads: Option<Arc<crate::common::retirement::ThreadRegistry>>,
-    ) -> Result<Arc<Self>, NetError> {
         Self::new_with_quality(
             thread_name,
-            config,
+            Arc::new(config),
             context,
-            threads,
+            None,
             #[cfg(feature = "quality-doctor")]
             None,
         )
@@ -849,7 +824,7 @@ impl HttpClientInner {
 
     fn new_with_quality(
         thread_name: String,
-        config: HttpClientConfig,
+        config: Arc<HttpClientConfig>,
         context: Option<NetworkStatusContext>,
         threads: Option<Arc<crate::common::retirement::ThreadRegistry>>,
         #[cfg(feature = "quality-doctor")] inherited_quality: Option<QualityContext>,
@@ -877,7 +852,6 @@ impl HttpClientInner {
         let (supervisor_tx, supervisor_rx) = mpsc::channel(config.request_queue_capacity);
         let (response_tx, response_rx) = mpsc::channel(config.response_queue_capacity);
         let (callback_tx, callback_rx) = mpsc::channel(config.callback_queue_capacity);
-        let config = Arc::new(config);
         let in_flight = Arc::new(Semaphore::new(config.request_queue_capacity));
         let shutdown_notify = Arc::new(Notify::new());
 
@@ -1697,7 +1671,7 @@ impl HttpClientInner {
                 }
                 continue;
             }
-            let response = match result {
+            let mut response = match result {
                 Ok(response) => response,
                 Err(error) => {
                     if retry_error_is_eligible(&error) && policy.should_retry_error(&error) {
@@ -1723,7 +1697,7 @@ impl HttpClientInner {
                     RetryStopReason::NotRetryable
                 });
             }
-            let headers = response.headers().clone();
+            let headers = std::mem::take(response.headers_mut());
             #[cfg(feature = "http-client-http2")]
             let response_info =
                 HttpResponseInfo::from_response(response.version(), self.config.http2());
@@ -2338,8 +2312,8 @@ async fn run_request(
         #[cfg(feature = "quality-doctor")]
         let request_build = job.control.quality_phase(PhaseKind::RequestBuild);
         let build = build_request(
-            request_path,
-            request_headers.clone(),
+            &request_path,
+            &request_headers,
             request_body.clone(),
             request_body_present,
             config,
@@ -2353,6 +2327,7 @@ async fn run_request(
             &job.control,
         );
         let prepared = run_budget(budget, &job.control, ErrorStage::Provider, build).await;
+        drop(request_path);
         #[cfg(feature = "quality-doctor")]
         drop(request_build);
         #[cfg(feature = "quality-doctor")]
@@ -2641,8 +2616,8 @@ fn terminal_error(lifecycle: &mut RetryObserverLifecycle, error: NetError) -> Ht
 }
 
 async fn build_request(
-    path: String,
-    request_headers: http::HeaderMap,
+    path: &str,
+    request_headers: &http::HeaderMap,
     body: bytes::Bytes,
     body_present: bool,
     config: &HttpClientConfig,
@@ -2653,19 +2628,19 @@ async fn build_request(
     #[cfg(feature = "http-client-cookies")] cookie_context: &CookieRequestContext,
     #[cfg(feature = "http-client-cookies")] control: &CancellationSignal,
 ) -> Result<(reqwest::Request, bool, u64), NetError> {
-    let url = config.resolve_request_path(path.as_str())?;
+    let url = config.resolve_request_path(path)?;
     let body_is_empty = body.is_empty();
     let auth_generation = 0_u64;
     #[cfg(feature = "http-client-auth")]
     let mut auth_generation = auth_generation;
-    let mut headers = config.merge_headers(&request_headers)?;
+    let mut headers = config.merge_headers(request_headers)?;
     #[cfg(feature = "http-client-auth")]
     if let Some(auth) = config.auth() {
         let origin = url.origin().ascii_serialization();
         let mut context = AuthRequestContext::new(
             method,
             &origin,
-            path.as_str(),
+            path,
             _request_id,
             _attempt,
             &mut headers,
@@ -2725,8 +2700,8 @@ async fn build_spec_request(
     #[cfg(feature = "http-client-cookies")] control: &CancellationSignal,
 ) -> Result<(reqwest::Request, u64), NetError> {
     let (built, _, generation) = build_request(
-        request.path.clone(),
-        request.headers.clone(),
+        &request.path,
+        &request.headers,
         request.body.clone(),
         !request.body.is_empty(),
         config,
@@ -2890,7 +2865,7 @@ async fn read_response(
     // bytes_stream consumes the response head and its extensions immediately.
     let _rejected_upload = response.extensions_mut().remove::<upload::RejectedUpload>();
     let status = response.status();
-    let headers = response.headers().clone();
+    let headers = std::mem::take(response.headers_mut());
     #[cfg(feature = "http-client-http2")]
     let response_version = response.version();
     let result = async {

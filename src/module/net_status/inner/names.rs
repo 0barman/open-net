@@ -139,6 +139,7 @@ pub(crate) struct NameService {
     engine: Arc<CommonEngine>,
     state: Mutex<ServiceState>,
     wake: Condvar,
+    #[cfg(any(windows, test))]
     changes: watch::Sender<()>,
     #[cfg(any(windows, test))]
     provider: Arc<NameProvider>,
@@ -170,6 +171,7 @@ impl NameService {
                 active: None,
             }),
             wake: Condvar::new(),
+            #[cfg(any(windows, test))]
             changes: watch::channel(()).0,
             #[cfg(any(windows, test))]
             provider,
@@ -327,7 +329,7 @@ impl NameService {
         for consumer in consumers.values() {
             self.notify(&consumer.changes);
         }
-        self.notify(&self.changes);
+        self.notify_cleanup();
     }
 
     fn close_consumer(&self, id: u64) {
@@ -364,7 +366,7 @@ impl NameService {
             self.notify(&consumer.changes);
         }
         if cancelled_start {
-            self.notify(&self.changes);
+            self.notify_cleanup();
         }
     }
 
@@ -395,9 +397,21 @@ impl NameService {
         for consumer in consumers.values() {
             self.notify(&consumer.changes);
         }
+        self.notify_cleanup();
+    }
+
+    fn notify_cleanup(&self) {
+        #[cfg(any(windows, test))]
         self.notify(&self.changes);
     }
 
+    #[cfg(not(any(windows, test)))]
+    pub(crate) async fn wait_cleanup(&self) -> Result<(), NetError> {
+        // No provider can start on this platform.
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
     pub(crate) async fn wait_cleanup(&self) -> Result<(), NetError> {
         let mut changed = self.changes.subscribe();
         loop {
@@ -452,7 +466,7 @@ impl NameService {
                 }
             };
             let Some((consumer, cancelled)) = work else {
-                self.notify(&self.changes);
+                self.notify_cleanup();
                 return;
             };
             let deadline = Instant::now() + consumer.options.timeout();

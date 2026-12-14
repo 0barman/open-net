@@ -239,5 +239,34 @@ fn forbidden_common_or_request_headers_are_still_rejected_before_merging() {
     }
 }
 
+#[test]
+fn combined_capacity_overflow_is_a_configuration_error() -> Result<(), open_net::BoxError> {
+    // Each input fits separately. Their disjoint names exceed http 1.x's map capacity.
+    let mut common = HeaderMap::new();
+    let mut request = HeaderMap::new();
+    for id in 0..16_384 {
+        let value = HeaderValue::from_static("v");
+        common.try_insert(
+            HeaderName::from_bytes(format!("x-c-{id}").as_bytes())?,
+            value.clone(),
+        )?;
+        request.try_insert(
+            HeaderName::from_bytes(format!("x-r-{id}").as_bytes())?,
+            value,
+        )?;
+    }
+    let client = HttpClientConfig::new("https://example.com")?.with_common_headers(common)?;
+    let error = client
+        .merge_headers(&request)
+        .err()
+        .ok_or("oversized header merge succeeded")?;
+    if error.kind() != ErrorKind::InvalidConfig
+        || error.context().stage != Some(ErrorStage::Configuration)
+    {
+        return Err(format!("unexpected header merge error: {error:?}").into());
+    }
+    Ok(())
+}
+
 #[path = "support/crypto_provider.rs"]
 mod crypto_provider;

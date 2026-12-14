@@ -55,12 +55,9 @@ async fn follow(
     let generation = hops.initial_generation;
     #[cfg(feature = "http-client-auth")]
     let mut generation = generation;
-    #[cfg(not(feature = "http-client-auth"))]
-    let _ = hops.attempt;
-    let mut headers = config.merge_headers(hops.request_headers)?;
+    let mut redirect = None;
     let mut method = hops.method.clone();
     let mut body_present = hops.body_present;
-    let original_url = response.url().clone();
     let policy = config.redirect_policy();
     let security = config.transport_security();
     #[cfg(feature = "http-client-http2")]
@@ -100,11 +97,18 @@ async fn follow(
             .join(location)
             .map_err(|_| redirect_error(HttpRedirectError::InvalidLocation))?;
         next_url.set_fragment(None);
+        let (original_url, headers) = match &mut redirect {
+            Some(state) => state,
+            None => redirect.insert((
+                response.url().clone(),
+                config.merge_headers(hops.request_headers)?,
+            )),
+        };
         // Authorize the complete target before invoking providers, constructing
         // another request, or opening a connection. Replayability alone does not
         // authorize sending the body to a different origin.
         policy
-            .check_redirect(&original_url, response.url(), &next_url, followed, security)
+            .check_redirect(original_url, response.url(), &next_url, followed, security)
             .map_err(redirect_error)?;
         let (next_method, preserve_body) = redirect_method(status, &method);
         if preserve_body && body_present && !hops.replayable_body {
@@ -120,7 +124,7 @@ async fn follow(
         }
         let same_origin = response.url().origin() == next_url.origin();
         if !same_origin {
-            strip_sensitive_headers(&mut headers);
+            strip_sensitive_headers(headers);
             #[cfg(feature = "http-client-auth")]
             {
                 auth_allowed = false;
@@ -191,17 +195,12 @@ async fn follow(
             .map_err(|error| map_reqwest_error(error, ErrorStage::RequestBuild))?;
         drop(response);
         hops.control.record_transport_send()?;
+        let hop = (followed as u64).saturating_add(1);
         #[cfg(feature = "quality-doctor")]
         if let Some(probe) = hops.control.quality.get() {
-            probe.hop((followed as u64).saturating_add(1));
+            probe.hop(hop);
         }
-        response = execute_request(
-            client,
-            request,
-            hops.control,
-            (followed as u64).saturating_add(1),
-        )
-        .await?;
+        response = execute_request(client, request, hops.control, hop).await?;
     }
     Err(redirect_error(HttpRedirectError::TooManyRedirects))
 }
