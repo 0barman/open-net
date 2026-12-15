@@ -386,6 +386,14 @@ async fn h2_refused_stream_does_not_replay_a_reader_at_either_retry_layer() -> T
         let (done, mut stop) = oneshot::channel();
         let serve = async {
             let (socket, _) = peer.listener.accept().await?;
+            // A Windows socket accepted from the cloned listener can block the
+            // single-threaded runtime in h2::accept, including its watchdog.
+            #[cfg(windows)]
+            let socket = {
+                let socket = socket.into_std()?;
+                socket.set_nonblocking(true)?;
+                tokio::net::TcpStream::from_std(socket)?
+            };
             let tls = fixture::tls_acceptor(b"h2")?.accept(socket).await?;
             let mut conn = h2::server::handshake(tls).await?;
             let mut count = 0_usize;

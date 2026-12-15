@@ -158,12 +158,15 @@ async fn tls_peer_with_signal(
             connection.graceful_shutdown();
             if let Some(incoming) = connection.accept().await {
                 match incoming {
+                    // Windows can report ConnectionAborted during GOAWAY. The
+                    // response branch must still finish and provide the request.
                     Err(error)
                         if error.get_io().is_some_and(|error| {
                             matches!(
                                 error.kind(),
                                 std::io::ErrorKind::BrokenPipe
                                     | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
                             )
                         }) => {}
                     Err(error) => return Err(error.into()),
