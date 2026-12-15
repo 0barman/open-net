@@ -617,8 +617,9 @@ async fn result_api_connection_failure_remains_transport_error() -> TestResult {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address = listener.local_addr()?;
     drop(listener);
-    let config =
-        HttpClientConfig::new(format!("http://{address}"))?.with_timeout(Duration::from_secs(2))?;
+    // bounded() limits the request without racing the Windows TCP refusal
+    // against a shorter HTTP attempt timeout.
+    let config = HttpClientConfig::new(format!("http://{address}"))?;
     let (net, client) = make_client_with_config("result-transport-error", config).await?;
     match bounded(client.get("/unavailable")).await? {
         Ok(_) => {

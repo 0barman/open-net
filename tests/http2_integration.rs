@@ -72,18 +72,23 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let mut connection = server::handshake(stream).await?;
+    let mut response_queued = false;
     while let Some(result) = connection.accept().await {
         let (request, mut respond) = match result {
             Ok(result) => result,
             Err(error)
-                if error.get_io().is_some_and(|io| {
-                    matches!(
-                        io.kind(),
-                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-                    )
-                }) =>
+                if response_queued
+                    && error.get_io().is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        )
+                    }) =>
             {
-                // 客户端完成读取后关闭连接时，h2 可能把写端关闭报告为 BrokenPipe。
+                // Windows 在 GOAWAY 收尾时也可能报告 ConnectionAborted。
+                // 客户端用例仍须读完响应并验证交付字节数。
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
@@ -92,6 +97,7 @@ where
         let mut send = respond.send_response(Response::new(()), false)?;
         send.send_data(Bytes::from_static(b"h2-"), false)?;
         send.send_data(Bytes::from_static(b"ok"), true)?;
+        response_queued = true;
         // 响应已经结束后发送 GOAWAY，避免测试服务一直等待连接池关闭。
         connection.graceful_shutdown();
     }

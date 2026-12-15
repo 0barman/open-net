@@ -88,8 +88,9 @@ async fn tcp_classification_does_not_depend_on_url_text() -> TestResult {
     let address = listener.local_addr()?;
     drop(listener);
     let net = OpenNet::new()?;
-    let config =
-        HttpClientConfig::new(format!("http://{address}"))?.with_timeout(Duration::from_secs(1))?;
+    // Windows can take over two seconds to report a loopback refusal. Let the
+    // outer TIMEOUT bound each request so we observe the actual TCP error.
+    let config = HttpClientConfig::new(format!("http://{address}"))?;
     let client = net
         .create_http_client_with_config("typed-tcp", config)
         .await?;
