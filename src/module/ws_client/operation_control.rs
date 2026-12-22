@@ -158,7 +158,7 @@ impl OperationControl {
         id: OperationId,
         options: &SendOptions,
         tracked: bool,
-        source: TaskSource,
+        source: Option<TaskSource>,
         reservation: TaskEventReservation,
     ) -> Arc<Self> {
         Self::new_with_deadline_phase(
@@ -179,7 +179,7 @@ impl OperationControl {
         id: OperationId,
         options: &SendOptions,
         tracked: bool,
-        source: TaskSource,
+        source: Option<TaskSource>,
         reservation: TaskEventReservation,
         deadline_phase: crate::ws::WsTimeoutPhase,
     ) -> Arc<Self> {
@@ -210,7 +210,7 @@ impl OperationControl {
                 },
                 connection: None,
                 response_deadline: None,
-                observation: Some(Observation {
+                observation: source.map(|source| Observation {
                     source,
                     reservation,
                 }),
@@ -350,6 +350,14 @@ impl OperationControl {
     }
     pub(crate) fn has_request_registration(&self) -> bool {
         self.lock().pending.is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn retained_task_bytes(&self) -> Result<Option<usize>> {
+        self.lock()
+            .observation
+            .as_ref()
+            .map(|observation| observation.source.payload_bytes())
+            .transpose()
     }
     pub(crate) fn cancel_token(&self) -> CancellationToken {
         self.cancelled.clone()

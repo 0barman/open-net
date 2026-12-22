@@ -240,7 +240,11 @@ fn blocking_handshake_limit_is_applied_to_the_retained_worker_quota() -> TestRes
     for maximum in [1, 3, 8] {
         let mut config = WebSocketClientConfig::default();
         config.dispatch.blocking_handshake_jobs = maximum;
-        let (_, worker) = crate::module::ws_client::test_support::new_inner(config)?;
+        let (inner, worker) = crate::module::ws_client::test_support::new_inner(config)?;
+        check(
+            std::ptr::eq(inner.config(), worker.config.as_ref()),
+            "client and worker must share their immutable configuration",
+        )?;
         check(
             worker.context_provider_slots.available_permits() == maximum,
             format!("worker handshake capacity ignored configured limit {maximum}"),

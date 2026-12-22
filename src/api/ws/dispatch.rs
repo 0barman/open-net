@@ -214,6 +214,34 @@ impl<'a> AdmissionContext<'a> {
     }
 }
 
+// Requests also feed the pending table. Keep binary owners alive through the
+// original lock-free terminal publication, even when there are no listeners.
+// A text copy, however, is needed only for a reserved delivery.
+fn initial_source(
+    message: &Message,
+    request: Option<(&Request, &RequestOptions)>,
+) -> Option<TaskSource> {
+    match request {
+        Some((request, _)) => Some(TaskSource::Request(Arc::new(request.clone()))),
+        None if matches!(message, Message::Binary(_)) => {
+            Some(TaskSource::Message(Arc::new(message.clone())))
+        }
+        None => None,
+    }
+}
+
+fn observation_source(
+    source: Option<&TaskSource>,
+    message: &Message,
+    reservation: &TaskEventReservation,
+) -> Option<TaskSource> {
+    source.cloned().or_else(|| {
+        reservation
+            .has_deliveries()
+            .then(|| TaskSource::Message(Arc::new(message.clone())))
+    })
+}
+
 pub(super) async fn prepare(
     runtime: &Arc<SessionRuntime>,
     message: &Message,
@@ -314,17 +342,15 @@ async fn prepare_inner(
             error
         }
     })?;
-    let source = match request {
-        Some((request, _)) => TaskSource::Request(Arc::new(request.clone())),
-        None => TaskSource::Message(Arc::new(message.clone())),
-    };
+    let source = initial_source(message, request);
+    let payload_bytes = || source.as_ref().map_or(Ok(message.len()), TaskSource::payload_bytes);
     let reservation = if pending_lease.is_some() {
-        TaskEventReservation::unobserved(source.payload_bytes()?, options.lane)
+        TaskEventReservation::unobserved(payload_bytes()?, options.lane)
     } else {
         context
             .wait(
                 runtime.tasks.snapshot()?.reserve(
-                    source.payload_bytes()?,
+                    payload_bytes()?,
                     options.lane,
                     &context.lease,
                     before_registration,
@@ -340,7 +366,7 @@ async fn prepare_inner(
         runtime.allocate_operation()?,
         options,
         request.is_some(),
-        source.clone(),
+        observation_source(source.as_ref(), message, &reservation),
         reservation,
         deadline_phase,
     );
@@ -374,7 +400,7 @@ async fn prepare_inner(
                         .await?
                 }
             };
-            let TaskSource::Request(request) = source else {
+            let Some(TaskSource::Request(request)) = source else {
                 log_invariant(&control, "request_source_missing");
                 return Err(NetError::from(ErrorKind::Internal));
             };
@@ -454,21 +480,21 @@ pub(super) fn try_prepare(
         context.deadline,
         request.and_then(|(_, options)| options.registration_deadline),
     ))?;
-    let source = match request {
-        Some((request, _)) => TaskSource::Request(Arc::new(request.clone())),
-        None => TaskSource::Message(Arc::new(message.clone())),
-    };
+    let source = initial_source(message, request);
     let reservation = runtime
         .tasks
         .snapshot()?
-        .try_reserve(source.payload_bytes()?, options.lane)?;
+        .try_reserve(
+            source.as_ref().map_or(Ok(message.len()), TaskSource::payload_bytes)?,
+            options.lane,
+        )?;
     let control = OperationControl::new(
         runtime.client_id,
         runtime.id,
         runtime.allocate_operation()?,
         options,
         request.is_some(),
-        source.clone(),
+        observation_source(source.as_ref(), message, &reservation),
         reservation,
     );
     control.set_retry_started(started);
@@ -493,7 +519,7 @@ pub(super) fn try_prepare(
                 request_options.registration_deadline,
             ))?;
             let slot = runtime.pending.try_reserve_slot()?;
-            let TaskSource::Request(request) = source else {
+            let Some(TaskSource::Request(request)) = source else {
                 log_invariant(&control, "request_source_missing");
                 return Err(NetError::from(ErrorKind::Internal));
             };

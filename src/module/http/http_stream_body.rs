@@ -450,7 +450,10 @@ impl Stream for FusedHttpBody {
                                 shared.finish_locked(state, Some(shared.annotate(error.clone())));
                         }
                         Poll::Ready(None) => cleanup = shared.finish_locked(state, None),
-                        Poll::Ready(Some(Ok(bytes))) if !bytes.is_empty() => {
+                        // Only an idle deadline moves when bytes arrive.
+                        Poll::Ready(Some(Ok(bytes)))
+                            if state.idle_timeout.is_some() && !bytes.is_empty() =>
+                        {
                             match state.base_budget.with_phase(
                                 Instant::now(),
                                 state.idle_timeout,
@@ -971,6 +974,42 @@ mod tests {
             )?;
         }
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_without_idle_timeout_leaves_the_total_timer_alone() -> TestResult {
+        let Fixture {
+            mut stream,
+            supervisor,
+            clean_at_observer,
+            ..
+        } = fixture(
+            vec![Ok(Bytes::from_static(b"data"))],
+            false,
+            None,
+            Some(Duration::from_secs(5)),
+        )?;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        check(
+            matches!(stream.next().await, Some(Ok(bytes)) if bytes == Bytes::from_static(b"data")),
+            "body delivery failed",
+        )?;
+        // No supervisor has polled yet, so a redundant notify_one would leave a permit.
+        check(
+            stream.shared.progress.notified().now_or_never().is_none(),
+            "delivery woke the supervisor without an idle deadline",
+        )?;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        check(
+            supervisor.now_or_never().is_some() && clean_at_observer.load(Ordering::SeqCst),
+            "total timeout did not release the body and capacity before completion",
+        )?;
+        check(
+            matches!(stream.next().await, Some(Err(error))
+                if error.timeout_phase() == Some(TimeoutPhase::Total))
+                && stream.next().await.is_none(),
+            "expected one total timeout followed by EOF",
+        )
     }
 
     #[tokio::test(start_paused = true)]

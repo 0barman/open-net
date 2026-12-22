@@ -50,6 +50,53 @@ async fn saturation_does_not_turn_finished_work_into_expiry() {
     assert_eq!(counters(&doctor).records_evicted(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn recovered_finishes_obey_history_and_ttl_boundaries() -> Result<(), &'static str> {
+    let limits = QualityLimits::default()
+        .with_ingress_capacity(1)
+        .with_history_capacity(1);
+    let ttl = limits.retention();
+    let owner = QualityOwner::new(QualityDoctorConfig::detailed().with_limits(limits));
+    let doctor = owner.doctor().ok_or("missing doctor")?;
+    let context = owner.context();
+    let begin = || {
+        context
+            .begin(protocol(), operation(), 7)
+            .ok_or("begin failed")
+    };
+    let state = |probe: &QualityProbe| match doctor.lookup(&probe.reference()) {
+        QualityLookup::Available(report) => Some(report.state()),
+        _ => None,
+    };
+
+    // Begin fills ingress, so both finishes reach history through reconcile.
+    let first = begin()?;
+    first.finish();
+    doctor.inner.drive();
+    let second = begin()?;
+    second.finish();
+    let tick = Duration::from_nanos(1);
+    tokio::time::advance(ttl.saturating_sub(tick)).await;
+    if !matches!(doctor.lookup(&first.reference()), QualityLookup::Evicted)
+        || state(&second) != Some(QualityObservationState::Completed)
+    {
+        return Err("history must retain only the newest completion before TTL");
+    }
+
+    let active = begin()?;
+    tokio::time::advance(tick).await;
+    if !matches!(doctor.lookup(&second.reference()), QualityLookup::Evicted)
+        || state(&active) != Some(QualityObservationState::InProgress)
+    {
+        return Err("only the completed report is due at collector TTL");
+    }
+    tokio::time::advance(ttl).await;
+    if state(&active) != Some(QualityObservationState::Expired) {
+        return Err("overdue active report did not expire");
+    }
+    Ok(())
+}
+
 #[test]
 fn final_drop_closes_abandoned_observation_only_after_last_clone() {
     let (_owner, doctor, probe) = small();

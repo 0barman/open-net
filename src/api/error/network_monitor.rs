@@ -2,6 +2,7 @@
 
 use super::{ErrorStage, NetError};
 use std::error::Error as _;
+#[cfg(any(feature = "net-status", test))]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,7 +89,7 @@ pub struct NetworkMonitorDiagnostic {
 
 impl NetError {
     /// Add a fallback monitor step without replacing a more specific one.
-    #[cfg_attr(not(any(feature = "net-status", test)), allow(dead_code))]
+    #[cfg(any(feature = "net-status", test))]
     pub(crate) fn with_network_monitor_phase(self, phase: NetworkMonitorPhase) -> Self {
         self.with_network_monitor_diagnostic(NetworkMonitorDiagnostic {
             phase,
@@ -98,7 +99,7 @@ impl NetError {
     }
 
     /// Keep the original step and fill only timing evidence not already present.
-    #[cfg_attr(not(any(feature = "net-status", test)), allow(dead_code))]
+    #[cfg(any(feature = "net-status", test))]
     pub(crate) fn with_network_monitor_diagnostic(
         mut self,
         diagnostic: NetworkMonitorDiagnostic,

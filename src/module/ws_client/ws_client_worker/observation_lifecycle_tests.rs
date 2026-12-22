@@ -31,7 +31,7 @@ async fn actual_worker_commits_matching_history_and_state_then_closes_before_cle
                 ..WebSocketClientConfig::default()
             })?;
         let (runtime, journal) = crate::module::ws_client::v2_test_support::unconnected(
-            worker.config.clone(),
+            worker.config.as_ref().clone(),
             crate::ws::ResponseRouting::Disabled,
             10,
             20,

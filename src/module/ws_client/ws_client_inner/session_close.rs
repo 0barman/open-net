@@ -107,7 +107,7 @@ impl WSClientInner {
             Ok(None) => {}
         }
         let deadline = tokio::time::Instant::now()
-            .checked_add(self.close_timeout)
+            .checked_add(self.config.close_timeout)
             .ok_or_else(|| {
                 NetError::config("close_timeout", "cannot represent a close deadline")
                     .with_stage(crate::error::ErrorStage::Close)

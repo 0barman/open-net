@@ -21,7 +21,7 @@ For a TCP-only application, add the following dependency to `Cargo.toml`.
 
 ```toml
 [dependencies]
-open-net = { version = "0.5.0", default-features = false, features = ["tcp-client"] }
+open-net = { version = "0.5.2", default-features = false, features = ["tcp-client"] }
 ```
 
 The default feature is `ws-client`. Both `ws-client` and `http-client` enable

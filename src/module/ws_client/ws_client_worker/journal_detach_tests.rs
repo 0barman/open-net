@@ -61,7 +61,7 @@ async fn native_journal_detach_releases_retry_admission_in_the_actual_worker() -
                 ..WebSocketClientConfig::default()
             })?;
         let (runtime, journal) = crate::module::ws_client::v2_test_support::unconnected(
-            worker.config.clone(),
+            worker.config.as_ref().clone(),
             crate::ws::ResponseRouting::Disabled,
             10,
             20,

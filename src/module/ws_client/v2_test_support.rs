@@ -45,7 +45,7 @@ pub(crate) fn operation(
         OperationId::from_allocated(id),
         options,
         tracked,
-        source,
+        Some(source),
         reservation,
     ))
 }

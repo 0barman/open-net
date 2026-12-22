@@ -6,6 +6,11 @@ use tokio::sync::OwnedSemaphorePermit;
 
 type Callback<T> = dyn Fn(CallbackContext, Result<T>) + Send + Sync + 'static;
 type Driver = dyn Fn() -> Result<()> + Send + Sync + 'static;
+// Only HTTP observations carry a token. Option<Infallible> occupies no space.
+#[cfg(any(feature = "http-client", test))]
+type LifetimeToken = Box<dyn Send + Sync>;
+#[cfg(not(any(feature = "http-client", test)))]
+type LifetimeToken = std::convert::Infallible;
 
 pub(super) struct Registration<T> {
     pub(super) id: SubscriptionId,
@@ -36,7 +41,7 @@ pub(super) struct RegistrationState<T> {
     permit: Option<Arc<OwnedSemaphorePermit>>,
     receive_waker: Option<Waker>,
     close_waker: Option<Waker>,
-    lifetime: Option<Box<dyn Send + Sync>>,
+    lifetime: Option<LifetimeToken>,
 }
 enum Delivery<T> {
     Value(Arc<T>),
@@ -118,8 +123,8 @@ impl<T> Registration<T> {
     pub(super) fn is_active(&self) -> bool {
         lock(&self.state).active
     }
-    #[cfg_attr(not(any(feature = "http-client", test)), allow(dead_code))]
-    pub(super) fn bind_lifetime(&self, lifetime: Box<dyn Send + Sync>) -> Result<()> {
+    #[cfg(any(feature = "http-client", test))]
+    pub(super) fn bind_lifetime(&self, lifetime: LifetimeToken) -> Result<()> {
         let mut state = lock(&self.state);
         if !state.active || state.source_closed {
             drop(state);
@@ -170,20 +175,18 @@ impl<T> Registration<T> {
                 state.source_closed = closed;
                 let old_pending = std::mem::replace(&mut state.pending_error, failure.clone());
                 let old_error = std::mem::replace(&mut state.final_error, failure.clone());
-                let lifetime = if closed { state.lifetime.take() } else { None };
                 (
                     Some(old),
                     old_pending,
                     old_error,
                     state.receive_waker.take(),
-                    lifetime,
+                    state.lifetime.take_if(|_| closed),
                 )
             }
         };
         let (old, old_pending, old_error, waker, lifetime) = retired;
         // SDK ownership is retired before any user-controlled destructor or wake.
-        drop(lifetime);
-        drop((old, old_pending, old_error));
+        drop((lifetime, old, old_pending, old_error));
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -219,12 +222,15 @@ impl<T> Registration<T> {
             state.source_closed = closed;
             let pending_error = std::mem::replace(&mut state.pending_error, failure.clone());
             let final_error = std::mem::replace(&mut state.final_error, failure);
-            let lifetime = if closed { state.lifetime.take() } else { None };
-            (old, pending_error, final_error, lifetime)
+            (
+                old,
+                pending_error,
+                final_error,
+                state.lifetime.take_if(|_| closed),
+            )
         };
         let (old, pending_error, final_error, lifetime) = retired;
-        drop(lifetime);
-        drop((old, pending_error, final_error));
+        drop((lifetime, old, pending_error, final_error));
     }
     pub(super) fn unsubscribe(&self) -> bool {
         let retired = {
@@ -256,9 +262,7 @@ impl<T> Registration<T> {
         let (initial, error, callback, driver, executor, permit, receive, close, lifetime) =
             retired;
         // A captured value may itself subscribe again from its destructor.
-        drop(permit);
-        drop(lifetime);
-        drop((initial, error, callback, driver, executor));
+        drop((permit, lifetime, initial, error, callback, driver, executor));
         if let Some(waker) = receive {
             waker.wake();
         }
