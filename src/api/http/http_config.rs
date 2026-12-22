@@ -599,8 +599,13 @@ impl HttpClientConfig {
     }
 
     #[cfg(feature = "http-client-auth")]
-    pub(crate) fn auth(&self) -> Option<Arc<dyn HttpAuth>> {
-        self.auth.as_ref().map(Arc::clone)
+    pub(crate) fn auth(&self) -> Option<&dyn HttpAuth> {
+        self.auth.as_deref()
+    }
+
+    #[cfg(feature = "http-client-middleware")]
+    pub(crate) fn has_middleware(&self) -> bool {
+        !self.middlewares.is_empty()
     }
 
     #[cfg(feature = "http-client-middleware")]

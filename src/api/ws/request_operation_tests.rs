@@ -744,7 +744,7 @@ async fn attempt_timer_selects_through_pending_and_keeps_earlier_response_budget
             runtime.allocate_operation()?,
             &options.send,
             true,
-            TaskSource::Request(request.clone()),
+            Some(TaskSource::Request(request.clone())),
             TaskEventReservation::unobserved(0, MessageLane::Normal),
             WsTimeoutPhase::Attempt,
         );

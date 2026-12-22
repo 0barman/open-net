@@ -636,6 +636,59 @@ async fn cross_origin_redirect_drops_provider_credentials() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_origin_401_cannot_refresh_the_original_credentials() -> TestResult {
+    let net = OpenNet::new()?;
+    for stream in [false, true] {
+        let target = ScriptServer::start(vec![ScriptResponse {
+            status: StatusCode::UNAUTHORIZED,
+            location: None,
+            body: b"unauthorized",
+        }])?;
+        let source = ScriptServer::start(vec![ScriptResponse {
+            status: StatusCode::TEMPORARY_REDIRECT,
+            location: Some(target.url.clone()),
+            body: b"redirect",
+        }])?;
+        let tokens = std::sync::Arc::new(RotatingSource {
+            refreshes: AtomicUsize::new(0),
+        });
+        let config = HttpClientConfig::new(&source.url)?
+            .with_redirect_policy(RedirectPolicy::allow_origins([&target.url])?)
+            .with_default_retry_policy(
+                HttpRetryPolicy::builder()
+                    .schedule(RetrySchedule::builder().max_attempts(2).build()?)
+                    .build()?,
+            )
+            .with_auth(BearerAuth::new(tokens.clone()));
+        let name = format!("auth-cross-origin-401-{stream}");
+        let client = net.create_http_client_with_config(&name, config).await?;
+        let status = if stream {
+            let request = HttpRequest::builder().path("/start").build()?;
+            client.stream(request).await?.status
+        } else {
+            client.get("/start").await?.status()
+        };
+        net.destroy_http_client(&name).await?;
+        let initial = source.finish()?;
+        let redirected = target.finish()?;
+        check(
+            status == StatusCode::UNAUTHORIZED && tokens.refreshes.load(Ordering::SeqCst) == 0,
+            "cross-origin 401 triggered a refresh or changed status",
+        )?;
+        check(
+            initial
+                .first()
+                .is_some_and(|r| r.contains("Bearer initial"))
+                && redirected
+                    .first()
+                    .is_some_and(|r| !r.to_ascii_lowercase().contains("authorization:")),
+            "unexpected authentication on redirect",
+        )?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn returning_to_original_origin_does_not_restore_provider_credentials() -> TestResult {
     // Reserve both ports before constructing the A -> B -> A response chain.
     let source_listener = TcpListener::bind("127.0.0.1:0")?;

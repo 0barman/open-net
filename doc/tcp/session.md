@@ -14,7 +14,7 @@ Add these dependencies to your application.
 
 ```toml
 [dependencies]
-open-net = { version = "0.5.0-beta.1", default-features = false, features = ["tcp-client"] }
+open-net = { version = "0.5.2", default-features = false, features = ["tcp-client"] }
 tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "sync", "time"] }
 ```
 

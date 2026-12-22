@@ -13,7 +13,10 @@ pub(super) struct ResponseHops<'a> {
     pub(super) method: &'a Method,
     pub(super) request_id: HttpRequestId,
     pub(super) attempt: u32,
-    pub(super) initial_generation: u64,
+    // Some(0) is a valid credential generation. Crossing origins clears the
+    // provider for all remaining hops of this attempt, including a final 401.
+    #[cfg(feature = "http-client-auth")]
+    pub(super) auth_generation: &'a mut Option<u64>,
     pub(super) control: &'a CancellationSignal,
     pub(super) budget: StreamBudget,
     #[cfg(feature = "http-client-cookies")]
@@ -25,36 +28,29 @@ pub(super) async fn follow_response_hops(
     hops: ResponseHops<'_>,
     config: &HttpClientConfig,
     client: &Client,
-) -> Result<(Response, u64, bool), NetError> {
+) -> Result<Response, NetError> {
+    let request_id = hops.request_id;
+    let attempt = hops.attempt;
     run_budget(
         hops.budget,
         hops.control,
         ErrorStage::Response,
-        follow(response, &hops, config, client),
+        follow(response, hops, config, client),
     )
     .await
     .map_err(|error| {
         error
-            .with_http_request_id(hops.request_id)
-            .with_http_attempt(hops.attempt)
+            .with_http_request_id(request_id)
+            .with_http_attempt(attempt)
     })
 }
 
 async fn follow(
     mut response: Response,
-    hops: &ResponseHops<'_>,
+    hops: ResponseHops<'_>,
     config: &HttpClientConfig,
     client: &Client,
-) -> Result<(Response, u64, bool), NetError> {
-    #[cfg(feature = "http-client-auth")]
-    let auth = config.auth();
-    #[cfg(feature = "http-client-auth")]
-    let mut auth_allowed = auth.is_some();
-    #[cfg(not(feature = "http-client-auth"))]
-    let auth_allowed = false;
-    let generation = hops.initial_generation;
-    #[cfg(feature = "http-client-auth")]
-    let mut generation = generation;
+) -> Result<Response, NetError> {
     let mut redirect = None;
     let mut method = hops.method.clone();
     let mut body_present = hops.body_present;
@@ -69,9 +65,11 @@ async fn follow(
     // Each response, including an unfollowable redirect or the final hop,
     // updates the store exactly once within the original headers budget.
     for followed in 0..=policy.max_redirects() {
-        check_stream_start(hops.budget, hops.control)?;
         #[cfg(feature = "http-client-cookies")]
-        update_response_cookies(&mut response, config, hops.request_id, hops.control)?;
+        {
+            check_stream_start(hops.budget, hops.control)?;
+            update_response_cookies(&mut response, config, hops.request_id, hops.control)?;
+        }
         check_stream_start(hops.budget, hops.control)?;
         let status = response.status();
         if !policy.is_enabled()
@@ -84,10 +82,10 @@ async fn follow(
                     | StatusCode::PERMANENT_REDIRECT
             )
         {
-            return Ok((response, generation, auth_allowed));
+            return Ok(response);
         }
         let Some(location) = response.headers().get(header::LOCATION) else {
-            return Ok((response, generation, auth_allowed));
+            return Ok(response);
         };
         let location = location
             .to_str()
@@ -112,7 +110,7 @@ async fn follow(
             .map_err(redirect_error)?;
         let (next_method, preserve_body) = redirect_method(status, &method);
         if preserve_body && body_present && !hops.replayable_body {
-            return Ok((response, generation, auth_allowed));
+            return Ok(response);
         }
         method = next_method;
         if !preserve_body {
@@ -127,7 +125,7 @@ async fn follow(
             strip_sensitive_headers(headers);
             #[cfg(feature = "http-client-auth")]
             {
-                auth_allowed = false;
+                *hops.auth_generation = None;
             }
         }
         // Keep only caller headers between hops. Providers are re-evaluated
@@ -137,32 +135,31 @@ async fn follow(
         #[cfg(any(feature = "http-client-auth", feature = "http-client-cookies"))]
         let mut next_headers = next_headers;
         #[cfg(feature = "http-client-auth")]
-        if auth_allowed {
-            if let Some(auth) = &auth {
-                let mut path = next_url.path().to_owned();
-                if let Some(query) = next_url.query() {
-                    path.push('?');
-                    path.push_str(query);
-                }
-                let origin = next_url.origin().ascii_serialization();
-                let mut context = AuthRequestContext::new(
-                    &method,
-                    &origin,
-                    &path,
-                    hops.request_id,
-                    hops.attempt,
-                    &mut next_headers,
-                );
-                let applied = AssertUnwindSafe(auth.apply(&mut context))
-                    .catch_unwind()
-                    .await;
-                check_stream_start(hops.budget, hops.control)?;
-                match applied {
-                    Ok(Ok(())) => generation = context.credential_generation(),
-                    Ok(Err(_)) | Err(_) => {
-                        return Err(NetError::from(ErrorKind::ProviderFailed)
-                            .with_stage(ErrorStage::Provider))
-                    }
+        if let (Some(generation), Some(auth)) = (hops.auth_generation.as_mut(), config.auth()) {
+            let mut path = next_url.path().to_owned();
+            if let Some(query) = next_url.query() {
+                path.push('?');
+                path.push_str(query);
+            }
+            let origin = next_url.origin().ascii_serialization();
+            let mut context = AuthRequestContext::new(
+                &method,
+                &origin,
+                &path,
+                hops.request_id,
+                hops.attempt,
+                &mut next_headers,
+            );
+            let applied = AssertUnwindSafe(auth.apply(&mut context))
+                .catch_unwind()
+                .await;
+            check_stream_start(hops.budget, hops.control)?;
+            match applied {
+                Ok(Ok(())) => *generation = context.credential_generation(),
+                Ok(Err(_)) | Err(_) => {
+                    return Err(
+                        NetError::from(ErrorKind::ProviderFailed).with_stage(ErrorStage::Provider)
+                    )
                 }
             }
         }

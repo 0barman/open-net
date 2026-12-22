@@ -429,6 +429,10 @@ impl TaskObserverSnapshot {
 }
 
 impl TaskEventReservation {
+    pub(crate) fn has_deliveries(&self) -> bool {
+        !self.deliveries.is_empty()
+    }
+
     /// Internal attempts use the logical operation's terminal reservation.
     pub(crate) fn unobserved(payload_bytes: usize, lane: MessageLane) -> Self {
         Self {

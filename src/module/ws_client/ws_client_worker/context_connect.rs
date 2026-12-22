@@ -20,7 +20,6 @@ mod retry_event_tests;
 pub(super) struct ContextConnectTask {
     pub(super) target: ConnectTarget,
     pub(super) budget: ConnectionBudget,
-    pub(super) client_config: WebSocketClientConfig,
     pub(super) network: Arc<CompiledNetworkConfig>,
     pub(super) provider_slots: Arc<Semaphore>,
     pub(super) resource_threads: Arc<crate::common::retirement::ThreadRegistry>,
@@ -61,6 +60,7 @@ impl ContextConnectTask {
         choose_delay: impl Fn(&crate::ws::ReconnectPolicy, usize) -> Duration,
     ) -> Result<(), NetError> {
         let policy = &self.target.options.reconnect;
+        let config = &self.target.runtime.config;
         let started_at = Instant::now();
         let cycle_deadline = self.budget.deadline();
         let mut gate = network_gate::NetworkGate::new(
@@ -137,16 +137,16 @@ impl ContextConnectTask {
                     .await
                     .map_err(TransportFailure::from)?;
                 let protocol = WebSocketConfig::default()
-                    .read_buffer_size(self.client_config.frames.read_buffer_size)
-                    .write_buffer_size(self.client_config.frames.write_buffer_size)
-                    .max_write_buffer_size(self.client_config.frames.max_write_buffer_size)
-                    .max_message_size(self.client_config.frames.max_message_size)
-                    .max_frame_size(self.client_config.frames.max_frame_size);
+                    .read_buffer_size(config.frames.read_buffer_size)
+                    .write_buffer_size(config.frames.write_buffer_size)
+                    .max_write_buffer_size(config.frames.max_write_buffer_size)
+                    .max_message_size(config.frames.max_message_size)
+                    .max_frame_size(config.frames.max_frame_size);
                 self.network
                     .dial_observed(
                         request,
                         protocol,
-                        self.client_config.tcp.nodelay,
+                        config.tcp.nodelay,
                         deadline.at(),
                         self.target.options.diagnostics.as_ref(),
                         #[cfg(feature = "quality-doctor")]
@@ -162,8 +162,8 @@ impl ContextConnectTask {
                 Ok(stream) => {
                     configure_tcp_socket(
                         &stream,
-                        self.client_config.tcp.send_buffer_size,
-                        self.client_config.tcp.keepalive.as_ref(),
+                        config.tcp.send_buffer_size,
+                        config.tcp.keepalive.as_ref(),
                     );
                     publish_connected(
                         &self.event_tx,

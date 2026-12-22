@@ -736,6 +736,11 @@ pub(crate) struct Collector {
     id_exhausted: AtomicU64,
     capabilities: Arc<QualityCapabilities>,
 }
+enum SnapshotMode {
+    Full,
+    SummaryOnly,
+}
+
 struct Store {
     #[cfg(test)]
     report_copies: usize,
@@ -1093,14 +1098,7 @@ impl Collector {
             .map(|sub| (sub.id, sub.options.query.clone()))
             .collect::<Vec<_>>();
         for (id, query) in snapshot_subscribers {
-            let mut snapshot = store.snapshot(self, query, now);
-            // Snapshot notifications contain aggregates only. Retaining a full
-            // history copy in every subscriber slot would multiply the budget.
-            snapshot.reports = Vec::new();
-            snapshot.findings = Vec::new();
-            snapshot.recent_drops = Vec::new();
-            snapshot.results_truncated = snapshot.summary.retained != 0;
-            let snapshot = Arc::new(snapshot);
+            let snapshot = Arc::new(store.snapshot(self, query, now, SnapshotMode::SummaryOnly));
             if let Some(sub) = store.subscribers.iter_mut().find(|sub| sub.id == id) {
                 let dropped = sub.send(QualityUpdate::SnapshotUpdated(snapshot));
                 store.record_subscriber_drops(dropped);
@@ -1134,7 +1132,11 @@ impl Store {
         }
         self.revision();
         self.pending.remove(&id);
-        self.order.retain(|value| *value != id);
+        if self.order.front() == Some(&id) {
+            self.order.pop_front();
+        } else {
+            self.order.retain(|value| *value != id);
+        }
         if self.tombstones.len() == config.limits.history {
             self.tombstones.pop_front();
         }
@@ -1361,6 +1363,11 @@ impl Store {
         }
     }
     fn expire(&mut self, now: Duration, config: &QualityDoctorConfig, updated: &mut Vec<u64>) {
+        // All report timestamps are relative to the collector's epoch.
+        if now < config.limits.ttl {
+            self.enforce_history(config);
+            return;
+        }
         let expired = self
             .records
             .iter()
@@ -1465,9 +1472,15 @@ impl Store {
         collector: &Collector,
         query: QualityQuery,
         now: Duration,
+        mode: SnapshotMode,
     ) -> QualitySnapshot {
         let window = query.window.unwrap_or(collector.config.limits.window);
-        let limit = query.limit.unwrap_or(collector.config.limits.query_results);
+        // The limit only bounds materialized details. A notification still counts
+        // every match and reports truncation whenever it omits a matching report.
+        let limit = match mode {
+            SnapshotMode::Full => query.limit.unwrap_or(collector.config.limits.query_results),
+            SnapshotMode::SummaryOnly => 0,
+        };
         let mut summary = QualitySummary::default();
         let mut latency = Vec::new();
         let mut reports = Vec::new();
@@ -1553,11 +1566,11 @@ impl Store {
             summary.p99 = Some(percentile(99));
         }
         let classified = summary.successes + summary.failures + summary.timeouts;
-        if comparable
+        if findings.len() < limit
+            && comparable
             && classified >= collector.config.policy.min_samples as u64
             && (summary.failures + summary.timeouts) as f64 / classified as f64
                 >= collector.config.policy.failure_ratio
-            && findings.len() < limit
         {
             findings.push(QualityFinding {
                 kind: QualityFindingKind::HighObservedFailureRatio,
@@ -1568,10 +1581,10 @@ impl Store {
                 threshold: None,
             });
         }
-        if (summary.incomplete > 0
-            || self.counters.ingress_dropped > 0
-            || self.counters.records_evicted > 0)
-            && findings.len() < limit
+        if findings.len() < limit
+            && (summary.incomplete > 0
+                || self.counters.ingress_dropped > 0
+                || self.counters.records_evicted > 0)
         {
             findings.push(QualityFinding {
                 kind: QualityFindingKind::IncompleteCoverage,
@@ -1591,7 +1604,10 @@ impl Store {
             state: collector.state(),
             summary,
             counters: self.counters.clone(),
-            recent_drops: self.recent_drops.iter().cloned().collect(),
+            recent_drops: match mode {
+                SnapshotMode::Full => self.recent_drops.iter().cloned().collect(),
+                SnapshotMode::SummaryOnly => Vec::new(),
+            },
             reports,
             findings,
             results_truncated: matched > limit,
@@ -1693,6 +1709,7 @@ impl QualityDoctor {
             &self.inner,
             query,
             self.inner.now(),
+            SnapshotMode::Full,
         )))
     }
     /// Looks up one report by a reference issued within this collector's scope.

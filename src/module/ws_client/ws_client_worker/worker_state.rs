@@ -16,7 +16,7 @@ pub(crate) struct WSClientWorker {
     /// 限制同步握手上下文提供器并发，防止超时后遗留用户线程无限累积。
     pub(in crate::module::ws_client) context_provider_slots: Arc<Semaphore>,
     /// 客户端级配置，提供心跳、Pong 检测、关闭等待及回调队列等运行参数。
-    pub(in crate::module::ws_client) config: WebSocketClientConfig,
+    pub(in crate::module::ws_client) config: Arc<WebSocketClientConfig>,
     /// 从客户端句柄接收连接、断开和关闭命令的通道。
     ///
     /// 工作器是该通道的唯一消费者，因此所有会改变生命周期的外部命令均在事件循环中

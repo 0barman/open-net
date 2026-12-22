@@ -1123,7 +1123,6 @@ impl WSClientWorker {
         let event_tx = self.io_event_tx.clone();
         let network_available = Arc::clone(&self.network_available);
         let network_status = self.network_status.clone();
-        let client_config = self.config.clone();
         let network = Arc::clone(&self.network);
         let provider_slots = Arc::clone(&self.context_provider_slots);
         let resource_threads = Arc::clone(&self.resource_threads);
@@ -1131,7 +1130,6 @@ impl WSClientWorker {
             context_connect::ContextConnectTask {
                 target,
                 budget,
-                client_config,
                 network,
                 provider_slots,
                 resource_threads,

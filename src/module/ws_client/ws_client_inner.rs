@@ -63,7 +63,6 @@ pub(crate) struct WSClientInner {
     quality: std::sync::OnceLock<crate::module::quality::QualityContext>,
     config: Arc<WebSocketClientConfig>,
     network_config: Arc<NetworkConfig>,
-    close_timeout: std::time::Duration,
     network_lease: Option<NetworkLease>,
     instance_id: ClientId,
     next_session_id: AtomicU64,
@@ -155,12 +154,12 @@ impl WSClientInner {
         let network_loss_epoch = network_status.as_ref().map_or(0, |receiver| {
             ::tokio::sync::watch::Receiver::borrow(receiver).loss_epoch
         });
+        let config = Arc::new(config);
         let inner = Arc::new(Self {
             #[cfg(feature = "quality-doctor")]
             quality: std::sync::OnceLock::new(),
-            config: Arc::new(config.clone()),
+            config: Arc::clone(&config),
             network_config: network.original(),
-            close_timeout: config.close_timeout,
             network_lease: network_lease.clone(),
             instance_id,
             next_session_id: AtomicU64::new(0),

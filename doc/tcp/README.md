@@ -24,7 +24,7 @@ Add these dependencies. Each program on this page runs independently with
 
 ```toml
 [dependencies]
-open-net = { version = "0.5.0-beta.1", default-features = false, features = ["tcp-client"] }
+open-net = { version = "0.5.2", default-features = false, features = ["tcp-client"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 ```
 

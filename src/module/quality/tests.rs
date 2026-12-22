@@ -355,6 +355,48 @@ async fn lost_finish_recovers_before_expiry_and_preserves_unclosed_phases() {
 }
 
 #[test]
+fn history_eviction_skips_the_head_until_it_completes() -> Result<(), &'static str> {
+    let owner = QualityOwner::new(
+        QualityDoctorConfig::detailed()
+            .with_limits(QualityLimits::default().with_history_capacity(1)),
+    );
+    let doctor = owner.doctor().ok_or("missing doctor")?;
+    let begin = || {
+        owner
+            .context()
+            .begin(protocol(), operation(), 7)
+            .ok_or("missing probe")
+    };
+    let head = begin()?;
+    let middle = begin()?;
+    let latest = begin()?;
+    for probe in [&middle, &latest] {
+        probe.result(QualityOutcome::Success);
+        probe.finish();
+    }
+    if !matches!(doctor.lookup(&middle.reference()), QualityLookup::Evicted)
+        || !matches!(doctor.lookup(&head.reference()), QualityLookup::Available(r)
+            if r.state() == QualityObservationState::InProgress)
+    {
+        return Err("eviction must skip the active head");
+    }
+
+    head.result(QualityOutcome::Success);
+    head.finish();
+    if !matches!(doctor.lookup(&head.reference()), QualityLookup::Evicted)
+        || !matches!(doctor.lookup(&latest.reference()), QualityLookup::Available(r)
+            if r.state() == QualityObservationState::Completed)
+    {
+        return Err("the head must be evicted as soon as it completes");
+    }
+    let store = doctor.inner.store.lock().map_err(|_| "poisoned store")?;
+    if store.order != [latest.reference().id()] || store.counters.records_evicted() != 2 {
+        return Err("unexpected history order or eviction count");
+    }
+    Ok(())
+}
+
+#[test]
 fn finish_with_a_live_guard_preserves_unknown_phase_end_and_releases_capacity() {
     let (owner, doctor, probe) = fixture(
         QualityDoctorConfig::detailed()

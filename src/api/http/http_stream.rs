@@ -52,7 +52,7 @@ pub struct HttpStreamResponse {
     #[cfg(feature = "http-client-http2")]
     info: crate::api::http::HttpResponseInfo,
     #[cfg(feature = "http-client-http2")]
-    flow_control: Arc<Mutex<crate::api::http::Http2FlowControlSnapshot>>,
+    flow_control: Option<Arc<Mutex<crate::api::http::Http2FlowControlSnapshot>>>,
 }
 
 impl HttpStreamResponse {
@@ -67,12 +67,25 @@ impl HttpStreamResponse {
         attempts: u32,
         stream: HttpByteStream,
     ) -> Self {
+        // The old HTTP/2 wrapper hid custom streams' size hints. Preserve that
+        // public behavior without allocating counters or locking on each poll.
         #[cfg(feature = "http-client-http2")]
-        let flow_control = Arc::new(Mutex::new(
-            crate::api::http::Http2FlowControlSnapshot::default(),
-        ));
-        #[cfg(feature = "http-client-http2")]
-        let stream = counted_stream(stream, Arc::clone(&flow_control));
+        let stream = {
+            let mut inner = stream;
+            Box::pin(futures_util::stream::poll_fn(move |cx| {
+                inner.as_mut().poll_next(cx)
+            }))
+        };
+        Self::from_parts(status, headers, request_id, attempts, stream)
+    }
+
+    pub(crate) fn from_parts(
+        status: StatusCode,
+        headers: HeaderMap,
+        request_id: HttpRequestId,
+        attempts: u32,
+        stream: HttpByteStream,
+    ) -> Self {
         Self {
             status,
             headers,
@@ -82,16 +95,20 @@ impl HttpStreamResponse {
             #[cfg(feature = "http-client-http2")]
             info: crate::api::http::HttpResponseInfo::default(),
             #[cfg(feature = "http-client-http2")]
-            flow_control,
+            flow_control: None,
         }
     }
 
     #[cfg(feature = "http-client-http2")]
     pub(crate) fn with_info(mut self, info: crate::api::http::HttpResponseInfo) -> Self {
+        // Only a negotiated HTTP/2 response publishes delivery counters.
         if let Some(snapshot) = info.flow_control {
-            if let Ok(mut current) = self.flow_control.lock() {
-                *current = snapshot;
-            }
+            let state = Arc::new(Mutex::new(snapshot));
+            self.stream = Box::pin(CountedStream {
+                inner: self.stream,
+                state: Arc::clone(&state),
+            });
+            self.flow_control = Some(state);
         }
         self.info = info;
         self
@@ -104,11 +121,12 @@ impl HttpStreamResponse {
 
     #[cfg(feature = "http-client-http2")]
     pub fn flow_control(&self) -> Option<crate::api::http::Http2FlowControlSnapshot> {
-        self.info.flow_control.map(|_| {
-            self.flow_control
-                .lock()
-                .map(|snapshot| *snapshot)
-                .unwrap_or_default()
+        self.flow_control.as_ref().map(|state| match state.lock() {
+            Ok(snapshot) => *snapshot,
+            Err(_) => {
+                crate::log_e!(crate::LogType::HTTP; "http.flow_control", "error", "poisoned_lock");
+                Default::default()
+            }
         })
     }
 
@@ -180,13 +198,54 @@ impl futures_util::Stream for CountedStream {
     }
 }
 
-#[cfg(feature = "http-client-http2")]
-fn counted_stream(
-    stream: HttpByteStream,
-    state: Arc<Mutex<crate::api::http::Http2FlowControlSnapshot>>,
-) -> HttpByteStream {
-    Box::pin(CountedStream {
-        inner: stream,
-        state,
-    })
+#[cfg(all(test, feature = "http-client-http2"))]
+#[tokio::test]
+async fn only_negotiated_http2_streams_track_delivery() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::api::http::{Http2Config, HttpResponseInfo};
+    use http::Version;
+
+    let body = || futures_util::stream::iter([Ok(Bytes::from_static(b"abc")), Ok(Bytes::new())]);
+    let mut custom = HttpStreamResponse::new(
+        StatusCode::OK,
+        HeaderMap::new(),
+        HttpRequestId(1),
+        1,
+        Box::pin(body()),
+    );
+    if custom.flow_control.is_some()
+        || custom.stream.size_hint() != (0, None)
+        || custom.next_chunk().await.transpose()? != Some(Bytes::from_static(b"abc"))
+        || custom.stream.size_hint() != (0, None)
+    {
+        return Err("unexpected custom stream metadata or delivery".into());
+    }
+    for version in [Version::HTTP_11, Version::HTTP_2] {
+        let response = HttpStreamResponse::from_parts(
+            StatusCode::OK,
+            HeaderMap::new(),
+            HttpRequestId(1),
+            1,
+            Box::pin(body()),
+        );
+        let info = HttpResponseInfo::from_response(version, &Http2Config::new());
+        let mut response = response.with_info(info);
+        if response.flow_control() != info.flow_control {
+            return Err("unexpected initial delivery counters".into());
+        }
+        if response.next_chunk().await.transpose()? != Some(Bytes::from_static(b"abc"))
+            || response.next_chunk().await.transpose()? != Some(Bytes::new())
+            || response.next_chunk().await.is_some()
+        {
+            return Err("stream contents or EOF changed".into());
+        }
+        let mut expected = info.flow_control;
+        if let Some(flow) = &mut expected {
+            flow.body_bytes_delivered = 3;
+            flow.body_chunks_delivered = 2;
+        }
+        if response.flow_control() != expected || response.info() != &info {
+            return Err("delivery counters or initial response metadata changed".into());
+        }
+    }
+    Ok(())
 }

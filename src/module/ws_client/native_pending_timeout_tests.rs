@@ -12,7 +12,7 @@ fn timed_core(options: &SendOptions, phase: WsTimeoutPhase) -> Result<Arc<Operat
         OperationId::from_allocated(1),
         options,
         true,
-        TaskSource::Request(request),
+        Some(TaskSource::Request(request)),
         TaskEventReservation::unobserved(0, MessageLane::Normal),
         phase,
     ))

@@ -1066,7 +1066,7 @@ impl HttpClientInner {
 
     #[cfg(feature = "http-client-middleware")]
     pub(crate) fn has_middleware(&self) -> bool {
-        !self.config.middleware_chain().is_empty()
+        self.config.has_middleware()
     }
 
     #[cfg(feature = "http-client-middleware")]
@@ -1497,13 +1497,22 @@ impl HttpClientInner {
             check_stream_start(total, &control)?;
             #[cfg(feature = "quality-doctor")]
             let preparation = control.quality_phase(PhaseKind::Preparation);
-            let build_future = build_spec_request(
-                &request,
+            #[cfg(feature = "http-client-auth")]
+            let mut auth_generation = None;
+            let build_future = build_request(
+                &request.path,
+                &request.headers,
+                &request.body,
+                !request.body.is_empty(),
                 &self.config,
                 &self.client,
                 &method,
                 request_id,
                 attempt,
+                #[cfg(feature = "http-client-auth")]
+                &mut auth_generation,
+                #[cfg(feature = "http-client-cookies")]
+                &request.cookie_context,
                 #[cfg(feature = "http-client-cookies")]
                 &control,
             );
@@ -1512,21 +1521,16 @@ impl HttpClientInner {
             drop(preparation);
             let headers_budget =
                 budget.with_phase(Instant::now(), resolved.headers, TimeoutPhase::Headers)?;
-            let (result, _auth_generation) = match prepared {
-                Ok((built, generation)) => (
+            let result = match prepared {
+                Ok(built) => {
                     run_budget(headers_budget, &control, ErrorStage::Response, async {
                         control.record_transport_send()?;
                         execute_request(&self.client, built, &control, 0).await
                     })
-                    .await,
-                    generation,
-                ),
-                Err(error) => (Err(error), 0),
+                    .await
+                }
+                Err(error) => Err(error),
             };
-            #[cfg(feature = "http-client-auth")]
-            let mut response_auth_generation = _auth_generation;
-            #[cfg(feature = "http-client-auth")]
-            let mut response_auth_allowed = self.config.auth().is_some();
             let result = match result {
                 Ok(response) => {
                     let hops = ResponseHops {
@@ -1538,31 +1542,21 @@ impl HttpClientInner {
                         method: &method,
                         request_id,
                         attempt,
-                        initial_generation: _auth_generation,
+                        #[cfg(feature = "http-client-auth")]
+                        auth_generation: &mut auth_generation,
                         control: &control,
                         budget: headers_budget,
                         #[cfg(feature = "http-client-cookies")]
                         cookie_context: &request.cookie_context,
                     };
-                    match follow_response_hops(response, hops, &self.config, &self.client).await {
-                        Ok((response, _generation, _auth_allowed)) => {
-                            #[cfg(feature = "http-client-auth")]
-                            {
-                                response_auth_generation = _generation;
-                                response_auth_allowed = _auth_allowed;
-                            }
-                            Ok(response)
-                        }
-                        Err(error) => Err(error),
-                    }
+                    follow_response_hops(response, hops, &self.config, &self.client).await
                 }
                 Err(error) => Err(error),
             };
             #[cfg(feature = "http-client-auth")]
-            if let Ok(response) = &result {
+            if let (Ok(response), Some(generation)) = (&result, auth_generation) {
                 if response.status() == http::StatusCode::UNAUTHORIZED
                     && !auth_retry_used
-                    && response_auth_allowed
                     && policy.allows_method(&method, true)
                     && attempt < policy.schedule().max_attempts()
                 {
@@ -1576,7 +1570,7 @@ impl HttpClientInner {
                             www_authenticate.as_ref(),
                             request_id,
                             attempt,
-                            response_auth_generation,
+                            generation,
                         );
                         let decision = run_budget(budget, &control, ErrorStage::Provider, async {
                             Ok(AssertUnwindSafe(auth.on_unauthorized(&context))
@@ -1735,8 +1729,13 @@ impl HttpClientInner {
             )?;
             check_budget(active_budget, &control, ErrorStage::Receive)?;
             stream.publish_supervisor(supervisor)?;
-            let response =
-                HttpStreamResponse::new(status, headers, request_id, attempt, Box::pin(stream));
+            let response = HttpStreamResponse::from_parts(
+                status,
+                headers,
+                request_id,
+                attempt,
+                Box::pin(stream),
+            );
             #[cfg(feature = "http-client-http2")]
             let response = response.with_info(response_info);
             return Ok(response);
@@ -2311,16 +2310,20 @@ async fn run_request(
         drop(getters);
         #[cfg(feature = "quality-doctor")]
         let request_build = job.control.quality_phase(PhaseKind::RequestBuild);
+        #[cfg(feature = "http-client-auth")]
+        let mut auth_generation = None;
         let build = build_request(
             &request_path,
             &request_headers,
-            request_body.clone(),
+            &request_body,
             request_body_present,
             config,
             client,
             &method,
             job.request_id,
             attempt,
+            #[cfg(feature = "http-client-auth")]
+            &mut auth_generation,
             #[cfg(feature = "http-client-cookies")]
             &cookie_context,
             #[cfg(feature = "http-client-cookies")]
@@ -2337,8 +2340,8 @@ async fn run_request(
         // Preparation and transport failures share the existing retry policy, while
         // every stage keeps the one absolute attempt deadline.
         let mut transfer = UploadTransfer::default();
-        let (response, _auth_generation) = match prepared {
-            Ok((mut request, _has_body, generation)) => (
+        let response = match prepared {
+            Ok(mut request) => {
                 run_budget(headers_budget, &job.control, ErrorStage::Response, async {
                     if let Some(reader) = upload.take() {
                         transfer = reader.attach(&mut request);
@@ -2348,15 +2351,10 @@ async fn run_request(
                         .headers(execute_request(client, request, &job.control, 0))
                         .await
                 })
-                .await,
-                generation,
-            ),
-            Err(error) => (Err(error), 0),
+                .await
+            }
+            Err(error) => Err(error),
         };
-        #[cfg(feature = "http-client-auth")]
-        let mut response_auth_generation = _auth_generation;
-        #[cfg(feature = "http-client-auth")]
-        let mut response_auth_allowed = config.auth().is_some();
         let response = match response {
             Ok(response) => {
                 let hops = ResponseHops {
@@ -2368,23 +2366,14 @@ async fn run_request(
                     method: &method,
                     request_id: job.request_id,
                     attempt,
-                    initial_generation: _auth_generation,
+                    #[cfg(feature = "http-client-auth")]
+                    auth_generation: &mut auth_generation,
                     control: &job.control,
                     budget: headers_budget,
                     #[cfg(feature = "http-client-cookies")]
                     cookie_context: &cookie_context,
                 };
-                match follow_response_hops(response, hops, config, client).await {
-                    Ok((response, _generation, _auth_allowed)) => {
-                        #[cfg(feature = "http-client-auth")]
-                        {
-                            response_auth_generation = _generation;
-                            response_auth_allowed = _auth_allowed;
-                        }
-                        Ok(response)
-                    }
-                    Err(error) => Err(error),
-                }
+                follow_response_hops(response, hops, config, client).await
             }
             Err(error) => Err(error),
         };
@@ -2432,12 +2421,12 @@ async fn run_request(
         if decision == RetryDecision::Stop {
             return finish_http_result(&mut lifecycle, result, RetryStopReason::ClassifierStopped);
         }
+        #[cfg(feature = "http-client-auth")]
         let mut auth_retry = false;
         #[cfg(feature = "http-client-auth")]
-        if let Ok(response) = &result {
+        if let (Ok(response), Some(generation)) = (&result, auth_generation) {
             if response.status == http::StatusCode::UNAUTHORIZED
                 && !auth_retry_used
-                && response_auth_allowed
                 && retry_allowed
                 && lifecycle.state.can_retry()
             {
@@ -2447,7 +2436,7 @@ async fn run_request(
                         response.headers.get(http::header::WWW_AUTHENTICATE),
                         job.request_id,
                         attempt,
-                        response_auth_generation,
+                        generation,
                     );
                     let action = run_budget(budget, &job.control, ErrorStage::Provider, async {
                         match AssertUnwindSafe(auth.on_unauthorized(&context))
@@ -2479,24 +2468,24 @@ async fn run_request(
                 }
             }
         }
-        #[cfg(feature = "http-client-auth")]
-        let blocked_auth = !auth_retry
-            && (auth_retry_used || auth_do_not_retry)
-            && result
-                .as_ref()
-                .is_ok_and(|response| response.status == http::StatusCode::UNAUTHORIZED);
-        #[cfg(not(feature = "http-client-auth"))]
-        let blocked_auth = false;
-        let requested = auth_retry
-            || (!blocked_auth
-                && match decision {
-                    RetryDecision::Retry => true,
-                    RetryDecision::Default => match &result {
-                        Ok(response) => policy.should_retry_status(response.status),
-                        Err(error) => policy.should_retry_error(error),
-                    },
-                    RetryDecision::Stop => false,
-                });
+        let requested = match decision {
+            #[cfg(feature = "http-client-auth")]
+            _ if auth_retry => true,
+            #[cfg(feature = "http-client-auth")]
+            _ if (auth_retry_used || auth_do_not_retry)
+                && result
+                    .as_ref()
+                    .is_ok_and(|response| response.status == http::StatusCode::UNAUTHORIZED) =>
+            {
+                false
+            }
+            RetryDecision::Retry => true,
+            RetryDecision::Default => match &result {
+                Ok(response) => policy.should_retry_status(response.status),
+                Err(error) => policy.should_retry_error(error),
+            },
+            RetryDecision::Stop => false,
+        };
         if !requested {
             let reason = match &result {
                 Ok(response) if response.status.is_success() => RetryStopReason::Completed,
@@ -2618,33 +2607,26 @@ fn terminal_error(lifecycle: &mut RetryObserverLifecycle, error: NetError) -> Ht
 async fn build_request(
     path: &str,
     request_headers: &http::HeaderMap,
-    body: bytes::Bytes,
+    body: &bytes::Bytes,
     body_present: bool,
     config: &HttpClientConfig,
     client: &Client,
     method: &Method,
     _request_id: HttpRequestId,
     _attempt: u32,
+    #[cfg(feature = "http-client-auth")] auth_generation: &mut Option<u64>,
     #[cfg(feature = "http-client-cookies")] cookie_context: &CookieRequestContext,
     #[cfg(feature = "http-client-cookies")] control: &CancellationSignal,
-) -> Result<(reqwest::Request, bool, u64), NetError> {
+) -> Result<reqwest::Request, NetError> {
     let url = config.resolve_request_path(path)?;
-    let body_is_empty = body.is_empty();
-    let auth_generation = 0_u64;
-    #[cfg(feature = "http-client-auth")]
-    let mut auth_generation = auth_generation;
-    let mut headers = config.merge_headers(request_headers)?;
+    let headers = config.merge_headers(request_headers)?;
+    #[cfg(any(feature = "http-client-auth", feature = "http-client-cookies"))]
+    let mut headers = headers;
     #[cfg(feature = "http-client-auth")]
     if let Some(auth) = config.auth() {
         let origin = url.origin().ascii_serialization();
-        let mut context = AuthRequestContext::new(
-            method,
-            &origin,
-            path,
-            _request_id,
-            _attempt,
-            &mut headers,
-        );
+        let mut context =
+            AuthRequestContext::new(method, &origin, path, _request_id, _attempt, &mut headers);
         let applied = AssertUnwindSafe(auth.apply(&mut context))
             .catch_unwind()
             .await;
@@ -2660,7 +2642,7 @@ async fn build_request(
                 );
             }
         }
-        auth_generation = context.credential_generation();
+        *auth_generation = Some(context.credential_generation());
     }
     #[cfg(feature = "http-client-cookies")]
     {
@@ -2679,43 +2661,14 @@ async fn build_request(
     let mut builder = client.request(method.clone(), url);
     builder = builder.headers(headers);
     if body_present || matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
-        builder = builder.body(body);
-        if body_is_empty {
+        builder = builder.body(body.clone());
+        if body.is_empty() {
             builder = builder.header(http::header::CONTENT_LENGTH, "0");
         }
     }
-    let built = builder
+    builder
         .build()
-        .map_err(|error| map_reqwest_error(error, ErrorStage::RequestBuild))?;
-    Ok((built, body_present, auth_generation))
-}
-
-async fn build_spec_request(
-    request: &HttpRequest,
-    config: &HttpClientConfig,
-    client: &Client,
-    method: &Method,
-    _request_id: HttpRequestId,
-    _attempt: u32,
-    #[cfg(feature = "http-client-cookies")] control: &CancellationSignal,
-) -> Result<(reqwest::Request, u64), NetError> {
-    let (built, _, generation) = build_request(
-        &request.path,
-        &request.headers,
-        request.body.clone(),
-        !request.body.is_empty(),
-        config,
-        client,
-        method,
-        _request_id,
-        _attempt,
-        #[cfg(feature = "http-client-cookies")]
-        &request.cookie_context,
-        #[cfg(feature = "http-client-cookies")]
-        control,
-    )
-    .await?;
-    Ok((built, generation))
+        .map_err(|error| map_reqwest_error(error, ErrorStage::RequestBuild))
 }
 
 fn admission_error(error: NetError, request_id: Option<HttpRequestId>) -> NetError {
@@ -2731,6 +2684,7 @@ fn admission_error(error: NetError, request_id: Option<HttpRequestId>) -> NetErr
     }
 }
 
+#[inline(never)]
 fn check_budget(
     budget: StreamBudget,
     control: &CancellationSignal,
@@ -2769,6 +2723,7 @@ async fn run_budget<T>(
     arbitrate_result(budget, control, stage, result)
 }
 
+#[inline(never)]
 fn arbitrate_result<T>(
     budget: StreamBudget,
     control: &CancellationSignal,
@@ -2871,6 +2826,7 @@ async fn read_response(
     let result = async {
         let mut stream = response.bytes_stream();
         let mut body = BytesMut::new();
+        #[cfg(feature = "http-client-http2")]
         let mut body_chunks = 0_u64;
         let mut read_budget =
             budget.with_phase(Instant::now(), idle_timeout, TimeoutPhase::IdleRead)?;
@@ -2884,33 +2840,40 @@ async fn read_response(
             };
             #[cfg(feature = "quality-doctor")]
             control.quality_chunk(chunk.len());
-            if !chunk.is_empty() {
+            if idle_timeout.is_some() && !chunk.is_empty() {
                 read_budget =
                     budget.with_phase(Instant::now(), idle_timeout, TimeoutPhase::IdleRead)?;
             }
             if body.len().saturating_add(chunk.len()) > max_response_bytes {
                 return Err(NetError::from(ErrorKind::ItemTooLarge).with_stage(ErrorStage::Receive));
             }
-            body_chunks = body_chunks.saturating_add(1);
+            #[cfg(feature = "http-client-http2")]
+            {
+                body_chunks = body_chunks.saturating_add(1);
+            }
             body.extend_from_slice(&chunk);
         }
-        Ok((body, body_chunks))
+        #[cfg(feature = "http-client-http2")]
+        let body = (body, body_chunks);
+        Ok(body)
     }
     .await;
-    let (body, _body_chunks) = match result {
+    let body = match result {
         Ok(body) => body,
         Err(error) if error.kind() == ErrorKind::Cancelled => return Err(error),
         Err(error) => {
             return Err(error.with_http_response_head(HttpResponseHead { status, headers }));
         }
     };
+    #[cfg(feature = "http-client-http2")]
+    let (body, body_chunks) = body;
     let response = HttpResponse::new(status, headers, body.freeze(), attempts, request_id);
     #[cfg(feature = "http-client-http2")]
     let response = {
         let mut info = HttpResponseInfo::from_response(response_version, http2);
         if let Some(mut flow) = info.flow_control {
             flow.body_bytes_delivered = response.body.len() as u64;
-            flow.body_chunks_delivered = _body_chunks;
+            flow.body_chunks_delivered = body_chunks;
             info.flow_control = Some(flow);
         }
         response.with_info(info)

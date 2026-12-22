@@ -7,6 +7,59 @@ use crate::module::ws_client::{
 use crate::ws::*;
 
 #[tokio::test]
+async fn text_observation_copy_requires_a_reserved_recipient() -> TestResult {
+    let runtime = fixture::runtime(
+        WebSocketClientConfig::default(),
+        ResponseRouting::Disabled,
+        true,
+    )
+    .await?;
+    let sender = fixture::sender(&runtime);
+    let text = "消息".repeat(4096);
+    for wait in [false, true] {
+        let mut events = None;
+        for observed in [false, true] {
+            let builder = sender.message(text.clone());
+            let prepared = if wait {
+                builder.prepare().await
+            } else {
+                builder.try_prepare()
+            }
+            .map_err(|error| error.into_error())?;
+            let receipt = prepared.commit()?;
+            let queued = runtime
+                .queue
+                .try_next()
+                .ok_or_else(|| test_error("missing queued message"))?;
+            check_eq!(queued.message.to_text()?, text.as_str())?;
+            check_eq!(
+                queued.dispatch_phase.retained_task_bytes()?,
+                observed.then_some(text.len())
+            )?;
+            if !observed {
+                events = Some(runtime.tasks.subscribe(TaskEventOptions::default())?);
+            }
+            receipt.cancel()?;
+            queued.release();
+            let observer = events
+                .as_mut()
+                .ok_or_else(|| test_error("missing observer"))?;
+            if observed {
+                let event = fixture::bounded(observer.recv())
+                    .await??
+                    .ok_or_else(|| test_error("missing observed task"))?;
+                check_eq!(event.operation_id, receipt.id())?;
+                check!(matches!(
+                    event.source, TaskSource::Message(m) if m.as_text() == Some(text.as_str())
+                ))?;
+            }
+            check!(observer.try_recv().is_err())?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn task_recipients_are_frozen_at_admission_and_terminals_are_unique() -> TestResult {
     let runtime = fixture::runtime(
         WebSocketClientConfig::default(),

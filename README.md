@@ -78,7 +78,7 @@ one declaration disables defaults. This library has no features named `http`,
 To use TCP on its own, add this dependency to your application.
 
 ```toml
-open-net = { version = "0.5", default-features = false, features = ["tcp-client"] }
+open-net = { version = "0.5.2", default-features = false, features = ["tcp-client"] }
 ```
 
 See the [TCP guide](doc/tcp.md) for send receipts, receive limits, typed addresses and TLS provider setup.
@@ -105,7 +105,7 @@ Start with Rust 1.89 or later and create a consumer with `cargo new my-app`.
 For an HTTP-only application, add the dependency from your application's directory.
 
 ```sh
-cargo add open-net@0.5 --no-default-features --features http-client
+cargo add open-net@0.5.2 --no-default-features --features http-client
 ```
 
 Each guide lists the application dependencies needed to compile its examples.
@@ -159,3 +159,7 @@ Standalone HTTP workers, other engines, process-wide log subscriptions and
 application-created tasks have separate owners. Drop initiates cleanup but does
 not confirm completion. See [engine and client lifecycle](doc/lifecycle.md) for
 a comparison of shutdown APIs, callback restrictions and complete examples.
+
+
+
+
